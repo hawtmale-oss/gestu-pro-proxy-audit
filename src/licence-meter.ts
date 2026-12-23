@@ -6,7 +6,7 @@
  * Responsibilities:
  *  1. Authoritative per-licence status (`active`, `grace`, `on_hold`, `canceled`, `expired`, `revoked`),
  *     `periodEnd`, `notAfter`, `monthlyCapMicroUsd` (default $10.00 = 10,000,000 µUSD) and
- *     `hardCapMicroUsd` (150% = $15.00 = 15,000,000 µUSD).
+ *     `hardCapMicroUsd` (the single-stage valve: $6.50 = 6,500,000 µUSD for Pro).
  *  2. Authoritative 2-device seat table (`deviceId -> keyId, firstSeenAt, lastSeenAt`).
  *  3. Atomic monthly spend counter in micro-USD (`µUSD`), total tokens, and request count per UTC
  *     calendar month (`yyyy-MM`), eliminating KV read-modify-write races and `kv.list()` fan-out.
@@ -16,11 +16,17 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
 import type { PlanTier, SubscriptionStatusId } from "./constants";
-import { DEFAULT_DEVICE_LIMIT, PLAN_FREE, STATUS, tierForProductId } from "./constants";
+import { DEFAULT_DEVICE_LIMIT, DEFAULT_IMAGE_COST_MICRO_USD, PLAN_FREE, PLAN_LITE, PLAN_PRO, PLAN_ULTRA, PRODUCT_ID_BUSINESS, STATUS, tierForProductId } from "./constants";
 import {
-  DEFAULT_HARD_CAP_MULTIPLIER,
   DEFAULT_FREE_MONTHLY_CAP_MICRO_USD,
+  DEFAULT_LITE_HARD_CAP_MICRO_USD,
+  DEFAULT_LITE_SOFT_CAP_MICRO_USD,
   DEFAULT_SOFT_CAP_MICRO_USD,
+  DEFAULT_PRO_OVERFLOW_THRESHOLD_MICRO_USD,
+  DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD,
+  FREE_THINKING_DEGRADE_EFFECTIVE_PERIOD,
+  FREE_THINKING_INPUT_CAP_TOKENS,
+  FREE_THINKING_OUTPUT_CAP_TOKENS,
   microUsdToPpm,
   PPM_LIMIT,
 } from "./cost";
@@ -32,10 +38,11 @@ import {
   monthsBetween,
   periodIdFor,
   periodRenewsAt,
+  tierLabel,
 } from "./quota";
 import { QUOTA_RETENTION_MONTHS } from "./store";
 
-export type QuotaMode = "normal" | "reduced";
+export type QuotaMode = "normal" | "reduced" | "thinking_low";
 
 export interface LicenceStateRecord {
   licenceId: string;
@@ -60,6 +67,7 @@ export interface LicenceUsageSummary {
   periodId: string;
   tier: PlanTier;
   usedMicroUsd: number;
+  frontierMicroUsd?: number;
   monthlyCapMicroUsd: number;
   hardCapMicroUsd: number;
   usedPpm: number;
@@ -72,6 +80,7 @@ export interface LicenceUsageSummary {
   monthlyInputTokenLimit: number;
   monthlyOutputTokenLimit: number;
   requestCount: number;
+  imageCount: number;
   renewsAt: number;
 }
 
@@ -136,7 +145,26 @@ export interface SetLicenceStateInput {
  * Over the cap a new stream is refused (429), never admitted by evicting a running one.
  */
 export const FREE_STREAMS_PER_DEVICE = 2;
+export const LITE_STREAMS_PER_DEVICE = 4;
 export const PRO_STREAMS_PER_DEVICE = 12;
+
+function defaultSoftCapFor(tier: PlanTier): number {
+  if (tier === PLAN_FREE) return DEFAULT_FREE_MONTHLY_CAP_MICRO_USD;
+  if (tier === PLAN_LITE) return DEFAULT_LITE_SOFT_CAP_MICRO_USD;
+  if (tier === PLAN_ULTRA) return DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD;
+  return DEFAULT_SOFT_CAP_MICRO_USD;
+}
+
+function hardCapFor(tier: PlanTier, softCapMicroUsd: number): number {
+  // Single-stage valves: the hard cap IS the cap (no reduced-mode stage between soft and hard).
+  // Lite always converges to its $4.00 valve and Pro to at least the $6.50 valve even when a
+  // stored row still carries the legacy $10.00 soft cap; Ultra floors to $7.00; larger stored
+  // caps (Business) pass through.
+  if (tier === PLAN_FREE) return softCapMicroUsd;
+  if (tier === PLAN_LITE) return Math.max(softCapMicroUsd, DEFAULT_LITE_HARD_CAP_MICRO_USD);
+  if (tier === PLAN_ULTRA) return Math.max(softCapMicroUsd, DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD);
+  return Math.max(softCapMicroUsd, DEFAULT_SOFT_CAP_MICRO_USD);
+}
 /**
  * Crash-cleanup horizon for a lease. A finished stream releases its lease when its spend is
  * recorded; the TTL only matters if that never happens, and it must outlast a long reasoning
@@ -149,11 +177,13 @@ const DUPLICATE_PROMPT_MAX_STREAK = 30;
 const DUPLICATE_PROMPT_COOLDOWN_MS = 15_000;
 
 interface InternalUsageRow {
+  frontierMicroUsd: number;
   usedMicroUsd: number;
   tokens: number;
   inputTokens: number;
   outputTokens: number;
   requestCount: number;
+  imageCount: number;
   updatedAt: number;
 }
 
@@ -215,6 +245,7 @@ export class LicenceMeter extends DurableObject<Env> {
           input_tokens INTEGER NOT NULL DEFAULT 0,
           output_tokens INTEGER NOT NULL DEFAULT 0,
           request_count INTEGER NOT NULL DEFAULT 0,
+          image_count INTEGER NOT NULL DEFAULT 0,
           updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS concurrency_leases (
@@ -232,10 +263,19 @@ export class LicenceMeter extends DurableObject<Env> {
       } catch {
         // Column already exists.
       }
+      try {
+        this.sqlExec(`ALTER TABLE monthly_usage ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0`);
+      } catch {
+        // Column already exists.
+      }
       this.sqlReady = true;
     } catch {
       // Fallback to in-memory maps when running in a test environment without SQLite storage.
       this.sqlReady = false;
+    }
+    // Preserve old monthly rows. Never fall back to a transient counter on a failed migration.
+    if (this.sqlReady && ![...this.sqlExec("PRAGMA table_info(monthly_usage)")].some(c => c["name"] === "frontier_micro_usd")) {
+      this.sqlExec("ALTER TABLE monthly_usage ADD COLUMN frontier_micro_usd INTEGER");
     }
   }
 
@@ -248,7 +288,7 @@ export class LicenceMeter extends DurableObject<Env> {
       periodEnd: 0,
       notAfter: 0,
       monthlyCapMicroUsd,
-      hardCapMicroUsd: Math.round(monthlyCapMicroUsd * DEFAULT_HARD_CAP_MULTIPLIER),
+      hardCapMicroUsd: monthlyCapMicroUsd,
       deviceLimit: DEFAULT_DEVICE_LIMIT,
       updatedAt: now,
     };
@@ -267,9 +307,7 @@ export class LicenceMeter extends DurableObject<Env> {
           periodEnd: Number(row["period_end"] ?? 0),
           notAfter: Number(row["not_after"] ?? 0),
           monthlyCapMicroUsd: Number(row["monthly_cap_micro_usd"] ?? DEFAULT_SOFT_CAP_MICRO_USD),
-          hardCapMicroUsd: Number(
-            row["hard_cap_micro_usd"] ?? Math.round(DEFAULT_SOFT_CAP_MICRO_USD * DEFAULT_HARD_CAP_MULTIPLIER),
-          ),
+          hardCapMicroUsd: Number(row["hard_cap_micro_usd"] ?? DEFAULT_SOFT_CAP_MICRO_USD),
           deviceLimit: Number(row["device_limit"] ?? DEFAULT_DEVICE_LIMIT),
           updatedAt: Number(row["updated_at"] ?? now),
         };
@@ -350,7 +388,7 @@ export class LicenceMeter extends DurableObject<Env> {
     if (this.sqlReady) {
       const rows = [
         ...this.sqlExec(
-          `SELECT used_micro_usd, tokens, input_tokens, output_tokens, request_count, updated_at FROM monthly_usage WHERE period_id = ?`,
+          `SELECT used_micro_usd, frontier_micro_usd, tokens, input_tokens, output_tokens, request_count, image_count, updated_at FROM monthly_usage WHERE period_id = ?`,
           periodId,
         ),
       ];
@@ -358,10 +396,14 @@ export class LicenceMeter extends DurableObject<Env> {
       if (row) {
         return {
           usedMicroUsd: Number(row["used_micro_usd"] ?? 0),
+          // Legacy rows only distinguished images from chat. Keep the old chat balance until rollover.
+          frontierMicroUsd: Number(row["frontier_micro_usd"] ?? Math.max(0,
+            Number(row["used_micro_usd"]) - Number(row["image_count"]) * DEFAULT_IMAGE_COST_MICRO_USD)),
           tokens: Number(row["tokens"] ?? 0),
           inputTokens: Number(row["input_tokens"] ?? 0),
           outputTokens: Number(row["output_tokens"] ?? 0),
           requestCount: Number(row["request_count"] ?? 0),
+          imageCount: Number(row["image_count"] ?? 0),
           updatedAt: Number(row["updated_at"] ?? now),
         };
       }
@@ -369,43 +411,75 @@ export class LicenceMeter extends DurableObject<Env> {
     const existing = this.memUsage.get(periodId);
     return existing
       ? { ...existing }
-      : { usedMicroUsd: 0, tokens: 0, inputTokens: 0, outputTokens: 0, requestCount: 0, updatedAt: now };
+      : { usedMicroUsd: 0, frontierMicroUsd: 0, tokens: 0, inputTokens: 0, outputTokens: 0, requestCount: 0, imageCount: 0, updatedAt: now };
   }
 
   private buildUsageSummary(state: LicenceStateRecord, periodId: string, now: number): LicenceUsageSummary {
     const row = this.readUsageRow(periodId, now);
     const tier = tierForProductId(state.plan);
-    const monthlyInputTokenLimit = monthlyInputTokenLimitFor(state.plan);
-    const monthlyOutputTokenLimit = monthlyOutputTokenLimitFor(state.plan);
+    // Permanent Free retains a monthly cost cap separate from the reasoning thresholds.
+    const freeDegradeActive = tier === PLAN_FREE && periodId >= FREE_THINKING_DEGRADE_EFFECTIVE_PERIOD;
+    const monthlyInputTokenLimit = freeDegradeActive
+      ? FREE_THINKING_INPUT_CAP_TOKENS
+      : monthlyInputTokenLimitFor(state.plan);
+    const monthlyOutputTokenLimit = freeDegradeActive
+      ? FREE_THINKING_OUTPUT_CAP_TOKENS
+      : monthlyOutputTokenLimitFor(state.plan);
     const capCheck = checkTierTokenCaps(
       { inputTokens: row.inputTokens, outputTokens: row.outputTokens },
       state.plan,
       periodId,
     );
     // Free always follows the current Free budget (DEFAULT_FREE_MONTHLY_CAP_MICRO_USD), whatever cap a
-    // device was upserted with, so a budget change applies to every Free device at once. Free has no
-    // reduced mode: its soft and hard cap are the same number.
+    // device was upserted with, so a budget change applies to every Free device at once.
     const softCap =
       tier === PLAN_FREE
-        ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD
+        ? (freeDegradeActive ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD : 500_000)
         : state.monthlyCapMicroUsd > 0
           ? state.monthlyCapMicroUsd
-          : DEFAULT_SOFT_CAP_MICRO_USD;
-    const hardCap =
+          : defaultSoftCapFor(tier);
+    const storedHardCap =
       tier === PLAN_FREE
         ? softCap
         : state.hardCapMicroUsd > 0
           ? state.hardCapMicroUsd
-          : Math.round(softCap * DEFAULT_HARD_CAP_MULTIPLIER);
-    const usedPpm = microUsdToPpm(row.usedMicroUsd, softCap);
-    const mode: QuotaMode = tier === PLAN_FREE ? "normal" : row.usedMicroUsd >= softCap ? "reduced" : "normal";
-    const exhausted = row.usedMicroUsd >= hardCap || !capCheck.allowed;
+          : hardCapFor(tier, softCap);
+    // Single-stage valves: Lite/Pro converge any stored soft cap onto the hard valve, so ppm and
+    // the client mirror never report a reduced stage that no longer exists.
+    const hardCap = tier === PLAN_FREE ? storedHardCap : hardCapFor(tier, storedHardCap);
+    // A configured fallback keeps paid consumer chat open. Business retains its own hard limit.
+    const hasOverflow = (tier === PLAN_PRO || tier === PLAN_ULTRA) && state.plan !== PRODUCT_ID_BUSINESS &&
+      !!this.env.PRO_OVERFLOW_UPSTREAM_BASE_URL?.trim() && !!this.env.PRO_OVERFLOW_UPSTREAM_MODEL_ID?.trim();
+    const rawThreshold =
+      tier === PLAN_ULTRA
+        ? (this.env.ULTRA_OVERFLOW_THRESHOLD_MICRO_USD?.trim() || this.env.PRO_OVERFLOW_THRESHOLD_MICRO_USD?.trim())
+        : this.env.PRO_OVERFLOW_THRESHOLD_MICRO_USD?.trim();
+    const threshold = Math.floor(Number(rawThreshold));
+    const defaultThreshold =
+      tier === PLAN_ULTRA
+        ? DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD
+        : DEFAULT_PRO_OVERFLOW_THRESHOLD_MICRO_USD;
+    const frontierLimit = Number.isFinite(threshold) && threshold > 0 ? threshold : defaultThreshold;
+    const freeEverydayUsed = Math.max(0, row.usedMicroUsd - row.frontierMicroUsd);
+    const effectiveSoftCap = hasOverflow ? frontierLimit : tier === PLAN_FREE ? softCap : hardCap;
+    const usedPpm = hasOverflow
+      ? Math.min(PPM_LIMIT, microUsdToPpm(row.frontierMicroUsd, frontierLimit))
+      : tier === PLAN_FREE
+        ? microUsdToPpm(freeEverydayUsed, effectiveSoftCap)
+        : microUsdToPpm(row.usedMicroUsd, effectiveSoftCap);
+    const overThinkingCaps =
+      row.inputTokens >= FREE_THINKING_INPUT_CAP_TOKENS || row.outputTokens >= FREE_THINKING_OUTPUT_CAP_TOKENS;
+    const mode: QuotaMode = freeDegradeActive && overThinkingCaps ? "thinking_low" : "normal";
+    const exhausted =
+      (!hasOverflow && (tier === PLAN_FREE ? freeEverydayUsed : row.usedMicroUsd) >= hardCap) ||
+      (!freeDegradeActive && !capCheck.allowed);
     return {
       periodId,
       tier,
       usedMicroUsd: row.usedMicroUsd,
-      monthlyCapMicroUsd: softCap,
-      hardCapMicroUsd: hardCap,
+      frontierMicroUsd: row.frontierMicroUsd,
+      monthlyCapMicroUsd: effectiveSoftCap,
+      hardCapMicroUsd: hasOverflow ? 0 : hardCap,
       usedPpm,
       limitPpm: PPM_LIMIT,
       mode,
@@ -416,6 +490,7 @@ export class LicenceMeter extends DurableObject<Env> {
       monthlyInputTokenLimit,
       monthlyOutputTokenLimit,
       requestCount: row.requestCount,
+      imageCount: row.imageCount,
       renewsAt: periodRenewsAt(now),
     };
   }
@@ -507,15 +582,14 @@ export class LicenceMeter extends DurableObject<Env> {
     const now = input.now ?? Date.now();
     const current = this.readState(now);
     const tier = tierForProductId(input.plan ?? current.plan);
-    const defaultCap = tier === PLAN_FREE ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD : DEFAULT_SOFT_CAP_MICRO_USD;
+    const defaultCap = defaultSoftCapFor(tier);
     const monthlyCapMicroUsd =
       input.monthlyCapMicroUsd && input.monthlyCapMicroUsd > 0
         ? Math.round(input.monthlyCapMicroUsd)
         : current.licenceId !== "" && current.monthlyCapMicroUsd > 0
           ? current.monthlyCapMicroUsd
           : defaultCap;
-    const hardCapMicroUsd =
-      tier === PLAN_FREE ? monthlyCapMicroUsd : Math.round(monthlyCapMicroUsd * DEFAULT_HARD_CAP_MULTIPLIER);
+    const hardCapMicroUsd = hardCapFor(tier, monthlyCapMicroUsd);
     const next: LicenceStateRecord = {
       licenceId: input.licenceId || current.licenceId,
       status: input.status,
@@ -536,15 +610,14 @@ export class LicenceMeter extends DurableObject<Env> {
     const now = input.now ?? Date.now();
     const current = this.readState(now);
     const tier = tierForProductId(input.plan || current.plan);
-    const defaultCap = tier === PLAN_FREE ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD : DEFAULT_SOFT_CAP_MICRO_USD;
+    const defaultCap = defaultSoftCapFor(tier);
     const monthlyCapMicroUsd =
       input.monthlyCapMicroUsd > 0
         ? Math.round(input.monthlyCapMicroUsd)
         : current.licenceId !== "" && current.monthlyCapMicroUsd > 0
           ? current.monthlyCapMicroUsd
           : defaultCap;
-    const hardCapMicroUsd =
-      tier === PLAN_FREE ? monthlyCapMicroUsd : Math.round(monthlyCapMicroUsd * DEFAULT_HARD_CAP_MULTIPLIER);
+    const hardCapMicroUsd = hardCapFor(tier, monthlyCapMicroUsd);
     const deviceLimit = input.deviceLimit !== undefined ? input.deviceLimit : current.deviceLimit;
     const nextState: LicenceStateRecord = {
       licenceId: input.licenceId || current.licenceId,
@@ -670,18 +743,23 @@ export class LicenceMeter extends DurableObject<Env> {
         allowed: false,
         httpStatus: 403,
         reason: "revoked",
-        message: "This Gestu Pro licence has been revoked.",
+        message: `This ${tierLabel(usage.tier)} licence has been revoked.`,
         state,
         usage,
       };
     }
 
     const effectiveExpiry = Math.max(state.periodEnd, state.notAfter);
-    if (!isGrantActive(state.status, effectiveExpiry, now)) {
+    // Permanent-Free grace: from FREE_THINKING_DEGRADE_EFFECTIVE_PERIOD a Free licence never
+    // expires by date (thinking degrades instead, see buildUsageSummary), so legacy trial
+    // stamps on existing rows stop mattering at the rollover with no migration.
+    const freePermanentGrace =
+      usage.tier === PLAN_FREE && usage.periodId >= FREE_THINKING_DEGRADE_EFFECTIVE_PERIOD;
+    if (!freePermanentGrace && !isGrantActive(state.status, effectiveExpiry, now)) {
       const message =
         usage.tier === PLAN_FREE
-          ? "Your 7-day Gestu Free trial has ended. Upgrade to Gestu Pro, use an on-device model, or add your own API key in Settings."
-          : `This Gestu Pro licence is ${state.status}. Renew your plan or add your own API key in Settings.`;
+          ? "Your 7-day Gestu Free trial has ended. Upgrade to Gestu Lite or Pro, use an on-device model, or add your own API key in Settings."
+          : `This ${tierLabel(usage.tier)} licence is ${state.status}. Renew your plan or add your own API key in Settings.`;
       return {
         allowed: false,
         httpStatus: 403,
@@ -706,9 +784,9 @@ export class LicenceMeter extends DurableObject<Env> {
         state.plan,
         usage.periodId,
       );
-      const planLabel = usage.tier === PLAN_FREE ? "Gestu Free" : "Gestu Pro";
+      const planLabel = tierLabel(usage.tier);
       const percentUsed = Math.min(100, Math.round((usage.usedPpm / Math.max(1, usage.limitPpm)) * 100));
-      const message = !capCheck.allowed
+      const message = usage.tier !== PLAN_FREE && !capCheck.allowed
         ? capCheck.message
         : `${planLabel} monthly usage allowance for ${usage.periodId} is reached ` +
           `(${percentUsed}% used). The allowance resets on the 1st.`;
@@ -725,7 +803,12 @@ export class LicenceMeter extends DurableObject<Env> {
     let leaseId = "";
     if (input.acquireLease !== false) {
       const activeLeases = this.pruneExpiredLeases(now);
-      const perSeat = usage.tier === PLAN_FREE ? FREE_STREAMS_PER_DEVICE : PRO_STREAMS_PER_DEVICE;
+      const perSeat =
+        usage.tier === PLAN_FREE
+          ? FREE_STREAMS_PER_DEVICE
+          : usage.tier === PLAN_LITE
+            ? LITE_STREAMS_PER_DEVICE
+            : PRO_STREAMS_PER_DEVICE;
       // A Free meter is one device by construction, whatever device limit it was upserted with.
       const seats = usage.tier === PLAN_FREE ? 1 : Math.max(1, Math.trunc(state.deviceLimit || 1));
       const maxLeases = perSeat * seats;
@@ -754,11 +837,13 @@ export class LicenceMeter extends DurableObject<Env> {
   }
 
   async recordSpend(input: {
+    frontierMicroUsd?: number;
     periodId?: string;
     costMicroUsd: number;
     tokens: number;
     inputTokens?: number;
     outputTokens?: number;
+    imageCount?: number;
     leaseId?: string;
     now?: number;
   }): Promise<LicenceUsageSummary> {
@@ -772,37 +857,70 @@ export class LicenceMeter extends DurableObject<Env> {
     const inputDelta = Math.max(0, Math.trunc(input.inputTokens ?? 0) || 0);
     const outputDelta = Math.max(0, Math.trunc(input.outputTokens ?? 0) || 0);
     const tokenDelta = Math.max(0, Math.trunc(input.tokens) || inputDelta + outputDelta);
+    const imageDelta = Math.max(0, Math.trunc(input.imageCount ?? 0) || 0);
 
     const current = this.readUsageRow(periodId, now);
+    const tier = tierForProductId(state.plan);
+    const defaultFrontierDelta = tier === PLAN_FREE || imageDelta ? 0 : costDelta;
+    const frontierDelta = Math.min(costDelta, Math.max(0,
+      Math.round(input.frontierMicroUsd ?? defaultFrontierDelta) || 0));
     const next: InternalUsageRow = {
+      frontierMicroUsd: current.frontierMicroUsd + frontierDelta,
       usedMicroUsd: current.usedMicroUsd + costDelta,
       tokens: current.tokens + tokenDelta,
       inputTokens: current.inputTokens + inputDelta,
       outputTokens: current.outputTokens + outputDelta,
       requestCount: current.requestCount + 1,
+      imageCount: current.imageCount + imageDelta,
       updatedAt: now,
     };
     this.memUsage.set(periodId, next);
     if (this.sqlReady) {
       this.sqlExec(
-        `INSERT INTO monthly_usage (period_id, used_micro_usd, tokens, input_tokens, output_tokens, request_count, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?)
+        `INSERT INTO monthly_usage (period_id, used_micro_usd, tokens, input_tokens, output_tokens, request_count, image_count, updated_at, frontier_micro_usd)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
          ON CONFLICT(period_id) DO UPDATE SET
            used_micro_usd = monthly_usage.used_micro_usd + excluded.used_micro_usd,
+           frontier_micro_usd = excluded.frontier_micro_usd,
            tokens = monthly_usage.tokens + excluded.tokens,
            input_tokens = monthly_usage.input_tokens + excluded.input_tokens,
            output_tokens = monthly_usage.output_tokens + excluded.output_tokens,
            request_count = monthly_usage.request_count + 1,
+           image_count = monthly_usage.image_count + excluded.image_count,
            updated_at = excluded.updated_at`,
         periodId,
         costDelta,
         tokenDelta,
         inputDelta,
         outputDelta,
+        imageDelta,
         now,
+        next.frontierMicroUsd,
       );
     }
     return this.buildUsageSummary(state, periodId, now);
+  }
+
+  /**
+   * Atomically records managed Pro image generation usage: increments `image_count` and deducts
+   * `costMicroUsd` into the same `usedMicroUsd` spend pool as chat ($10 soft / $15 hard cap).
+   */
+  async recordImageSpend(input: {
+    periodId?: string;
+    costMicroUsd: number;
+    imageCount?: number;
+    now?: number;
+  }): Promise<LicenceUsageSummary> {
+    const count = Math.max(1, Math.trunc(input.imageCount ?? 1) || 1);
+    return this.recordSpend({
+      periodId: input.periodId,
+      costMicroUsd: input.costMicroUsd,
+      tokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      imageCount: count,
+      now: input.now,
+    });
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -838,7 +956,19 @@ export class LicenceMeter extends DurableObject<Env> {
               tokens: number;
               inputTokens?: number;
               outputTokens?: number;
+              imageCount?: number;
               leaseId?: string;
+              now?: number;
+            },
+          ),
+        );
+      case "recordImageSpend":
+        return Response.json(
+          await this.recordImageSpend(
+            body.payload as {
+              periodId?: string;
+              costMicroUsd: number;
+              imageCount?: number;
               now?: number;
             },
           ),
@@ -886,6 +1016,7 @@ export async function callLicenceMeter<T>(
     | "getUsage"
     | "authorizeRequest"
     | "recordSpend"
+    | "recordImageSpend"
     | "releaseLease"
     | "getGlobalSpend"
     | "addGlobalSpend",
@@ -921,7 +1052,17 @@ export async function callLicenceMeter<T>(
             tokens: number;
             inputTokens?: number;
             outputTokens?: number;
+            imageCount?: number;
             leaseId?: string;
+            now?: number;
+          },
+        )) as unknown as T;
+      case "recordImageSpend":
+        return (await stub.recordImageSpend(
+          payload as {
+            periodId?: string;
+            costMicroUsd: number;
+            imageCount?: number;
             now?: number;
           },
         )) as unknown as T;

@@ -24,7 +24,12 @@ import {
   FREE_MONTHLY_OUTPUT_TOKENS,
 } from "./constants";
 import type { PriceTable } from "./cost";
-import { DEFAULT_SOFT_CAP_MICRO_USD, parsePriceTable } from "./cost";
+import {
+  DEFAULT_PRO_OVERFLOW_THRESHOLD_MICRO_USD,
+  DEFAULT_SOFT_CAP_MICRO_USD,
+  DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD,
+  parsePriceTable,
+} from "./cost";
 
 /**
  * The Cloudflare `ratelimit` binding surface this Worker uses, typed structurally.
@@ -68,6 +73,11 @@ export interface Env {
    */
   FREE_IP_RATE_LIMITER?: FreeRateLimiterBinding;
   /**
+   * Optional Cloudflare `ratelimit` binding for Pro managed image bursts (10/60s per account).
+   * Removes KV writes from the image generation hot path; KV remains the fallback when unbound.
+   */
+  PRO_IMAGE_RATE_LIMITER?: FreeRateLimiterBinding;
+  /**
    * Per-(scope, identity) day-counter object. When bound, the day windows stop writing a KV
    * counter per request; KV remains the fallback when it is absent.
    */
@@ -85,8 +95,8 @@ export interface Env {
 
   // ---- vars ---------------------------------------------------------------------------------
   /**
-   * Emergency-only global daily Free spend guardrail in USD (default `500` = $500/day).
-   * Normal trial users are governed by per-user trial limits (7-day window or $0.50 cap);
+   * Emergency-only global daily Free spend guardrail in USD (default `10` = $10/day).
+   * Free also has a separate $1 per-user monthly cap.
    * set to `"0"` or `"off"` to disable the emergency guardrail explicitly.
    */
   GESTU_FREE_EMERGENCY_DAILY_CAP_USD?: string;
@@ -113,10 +123,28 @@ export interface Env {
   UPSTREAM_BASE_URL?: string;
   /** Pro upstream model id (e.g. `deepseek-flash`). */
   UPSTREAM_MODEL_ID?: string;
+  ULTRA_UPSTREAM_MODEL_ID?: string;
+  /** Optional Ultra stage-2 mid-overflow model (e.g. `gpt-6.2-sol-Pro` between $8 and $11). */
+  ULTRA_MID_OVERFLOW_MODEL_ID?: string;
+  /** Monthly µUSD frontier spend threshold at which Ultra steps down to `ULTRA_MID_OVERFLOW_MODEL_ID` (default 8,000,000 = $8.00). */
+  ULTRA_MID_OVERFLOW_THRESHOLD_MICRO_USD?: string;
   /** Optional secondary Pro upstream base URL. */
   UPSTREAM_FALLBACK_BASE_URL?: string;
   /** Optional secondary Pro upstream model id. */
   UPSTREAM_FALLBACK_MODEL_ID?: string;
+  /**
+   * Optional Pro smart-routing overflow upstream base URL (Option 3: flagship Pro -> high-margin
+   * DeepSeek V4.1 High once a Pro subscriber crosses `PRO_OVERFLOW_THRESHOLD_MICRO_USD`, default $7/mo).
+   */
+  PRO_OVERFLOW_UPSTREAM_BASE_URL?: string;
+  /** Optional Pro smart-routing overflow upstream model id. */
+  PRO_OVERFLOW_UPSTREAM_MODEL_ID?: string;
+  /** Monthly µUSD chat-spend threshold at which Pro silently overflows to the overflow upstream (default 4,000,000 = $4.00; images excluded). */
+  PRO_OVERFLOW_THRESHOLD_MICRO_USD?: string;
+  /** Monthly µUSD chat-spend threshold at which Ultra silently overflows to the overflow upstream (default 7,000,000 = $7.00; images excluded). */
+  ULTRA_OVERFLOW_THRESHOLD_MICRO_USD?: string;
+  /** Optional API key for the Pro smart-routing overflow upstream (falls back to Free/DeepSeek key). */
+  PRO_OVERFLOW_API_KEY?: string;
   /** Legacy aliases for `UPSTREAM_BASE_URL` / `UPSTREAM_MODEL_ID`. */
   DEEPSEEK_BASE_URL?: string;
   DEEPSEEK_CHAT_MODEL?: string;
@@ -127,6 +155,17 @@ export interface Env {
   FREE_UPSTREAM_BASE_URL?: string;
   /** Free managed route upstream model id (`deepseek-flash`); never visible to a client. */
   FREE_UPSTREAM_MODEL_ID?: string;
+  /** Optional hours from a new Free device's `trialStartedAt` during which it tastes `UPSTREAM_MODEL_ID` (default 0 = off). */
+  FREE_TASTE_WINDOW_HOURS?: string;
+  /** Optional bonus µUSD cap for the Free flagship taste (default 0 = off; separate from Free's $1/mo everyday cap). */
+  FREE_TASTE_CAP_MICRO_USD?: string;
+  /** Optional dedicated upstream overrides for the public website live preview (`POST /v1/demo/chat`). */
+  DEMO_UPSTREAM_BASE_URL?: string;
+  DEMO_UPSTREAM_MODEL_ID?: string;
+  DEMO_REASONING_EFFORT?: string;
+  DEMO_MAX_TOKENS?: string;
+  DEMO_TURNS_PER_IP?: string;
+  DEMO_DAILY_GLOBAL_LIMIT?: string;
   GESTU_EXPOSED_MODELS?: string;
   GESTU_DEVICE_LIMIT?: string;
   GESTU_PUBLIC_BASE_URL?: string;
@@ -135,6 +174,17 @@ export interface Env {
   GOOGLE_PLAY_API_BASE?: string;
   RTDN_AUDIENCE?: string;
   IMAGE_GEN_BASE_URL?: string;
+  /** App version gate (`src/app-version.ts`). Empty minimum = gate off. */
+  GESTU_APP_MIN_VERSION?: string;
+  GESTU_APP_LATEST_VERSION?: string;
+  GESTU_APP_RETIRED_VERSIONS?: string;
+  GESTU_APP_DOWNLOAD_URL?: string;
+  /**
+   * Service binding to the `gestu-image-gen` Worker. A Worker cannot reach another Worker on the
+   * same zone through its public route (the subrequest skips the route and hits the empty origin,
+   * answering 522), so the image call goes over this binding when it is present.
+   */
+  IMAGE_GEN?: Fetcher;
 
   // ---- secrets ------------------------------------------------------------------------------
   /**
@@ -161,6 +211,23 @@ export interface Env {
    * When unset the endpoint answers 503 rather than exposing totals.
    */
   ADMIN_USAGE_SECRET?: string;
+  /**
+   * Shared secret for the relay bot-ingress hook (`POST /relay/bot/hook/{alias}/{secret}`,
+   * `x-gestu-bot-secret` header, or Slack legacy verification token). The operator sets the
+   * same value on both sides; unset answers 503 (ingress disabled), never open.
+   */
+  BOT_SHARED_SECRET?: string;
+  /**
+   * Optional GitHub webhook signing secret (`x-hub-signature-256` HMAC-SHA256). When set,
+   * GitHub-shaped posts authenticate by signature instead of the shared secret.
+   */
+  BOT_GITHUB_SECRET?: string;
+  /**
+   * Optional GitHub token for posting bot-job results back as issue/PR comments
+   * (`POST /relay/bot/reply` with a `github:{owner}/{repo}/{issue}` ref). Unset
+   * answers 503 for github refs; Slack response_url replies are unaffected.
+   */
+  BOT_GITHUB_TOKEN?: string;
   /** Server-to-server bearer secret for the Pro `gestu-image-gen` Worker. */
   IMAGE_GEN_API_KEY?: string;
   /**
@@ -168,6 +235,8 @@ export interface Env {
    * their virtual key is only ever accepted by this Worker.
    */
   UPSTREAM_API_KEY?: string;
+  /** `"free"` makes the Pro route use the Free route's upstream key (shared Azure deployment). */
+  PRO_UPSTREAM_KEY_SOURCE?: string;
   /** Optional fallback Pro upstream API key. */
   UPSTREAM_FALLBACK_API_KEY?: string;
   /** Meta / Model API key aliases (`META_API_KEY` / `MODEL_API_KEY`), accepted for older deployments. */
@@ -217,12 +286,27 @@ export interface ProxyConfig {
   proUpstreamBaseUrl: string;
   /** Pro upstream model id the `gestu-pro-flash` alias is rewritten to. */
   proUpstreamModelId: string;
+  ultraUpstreamModelId?: string;
+  ultraMidOverflowModelId?: string;
+  ultraMidOverflowThresholdMicroUsd?: number;
   /** Free managed route upstream base URL (no trailing slash). */
   freeUpstreamBaseUrl: string;
   /** Free managed route upstream model id. */
   freeUpstreamModelId: string;
   upstreamFallbackBaseUrl?: string;
   upstreamFallbackModelId?: string;
+  proOverflowUpstreamBaseUrl?: string;
+  proOverflowUpstreamModelId?: string;
+  proOverflowThresholdMicroUsd?: number;
+  ultraOverflowThresholdMicroUsd?: number;
+  freeTasteWindowHours?: number;
+  freeTasteCapMicroUsd?: number;
+  demoUpstreamBaseUrl?: string;
+  demoUpstreamModelId?: string;
+  demoReasoningEffort?: string;
+  demoMaxTokens?: number;
+  demoTurnsPerIp?: number;
+  demoDailyGlobalLimit?: number;
   exposedModels: string[];
   deviceLimit: number;
   publicBaseUrl: string;
@@ -263,6 +347,17 @@ function readInt(env: Env, name: keyof Env & string, fallback: number): number {
   return Math.floor(parsed);
 }
 
+function readOptionalInt(env: Env, name: keyof Env & string): number | undefined {
+  const raw = readString(env, name);
+  if (raw === "") return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    console.error(`config: ${name} is not a positive number; ignoring override`);
+    return undefined;
+  }
+  return Math.floor(parsed);
+}
+
 function readList(env: Env, name: keyof Env & string): string[] {
   return readString(env, name)
     .split(",")
@@ -295,10 +390,30 @@ export function readConfig(env: Env): ProxyConfig {
     DEFAULT_PRO_UPSTREAM_MODEL_ID;
   const fallbackBaseUrl = readString(env, "UPSTREAM_FALLBACK_BASE_URL").replace(/\/+$/, "");
   const fallbackModelId = readString(env, "UPSTREAM_FALLBACK_MODEL_ID") || upstreamModelId;
+  const proOverflowUpstreamBaseUrl = readString(env, "PRO_OVERFLOW_UPSTREAM_BASE_URL").replace(/\/+$/, "");
+  const proOverflowUpstreamModelId = readString(env, "PRO_OVERFLOW_UPSTREAM_MODEL_ID");
+  const proOverflowThresholdMicroUsd = readInt(
+    env,
+    "PRO_OVERFLOW_THRESHOLD_MICRO_USD",
+    DEFAULT_PRO_OVERFLOW_THRESHOLD_MICRO_USD,
+  );
+  const ultraOverflowThresholdMicroUsd =
+    readString(env, "ULTRA_OVERFLOW_THRESHOLD_MICRO_USD") !== ""
+      ? readInt(env, "ULTRA_OVERFLOW_THRESHOLD_MICRO_USD", DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD)
+      : readString(env, "PRO_OVERFLOW_THRESHOLD_MICRO_USD") !== ""
+        ? proOverflowThresholdMicroUsd
+        : DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD;
+  const ultraMidOverflowModelId = readString(env, "ULTRA_MID_OVERFLOW_MODEL_ID").trim();
+  const ultraMidOverflowThresholdMicroUsd =
+    readString(env, "ULTRA_MID_OVERFLOW_THRESHOLD_MICRO_USD") !== ""
+      ? readInt(env, "ULTRA_MID_OVERFLOW_THRESHOLD_MICRO_USD", 0)
+      : 0;
   const freeUpstreamBaseUrl =
     readString(env, "FREE_UPSTREAM_BASE_URL") || DEFAULT_FREE_UPSTREAM_BASE_URL;
   const freeUpstreamModelId =
     readString(env, "FREE_UPSTREAM_MODEL_ID") || DEFAULT_FREE_UPSTREAM_MODEL_ID;
+  const freeTasteWindowHours = readInt(env, "FREE_TASTE_WINDOW_HOURS", 0);
+  const freeTasteCapMicroUsd = readInt(env, "FREE_TASTE_CAP_MICRO_USD", 0);
 
   return {
     productId: readString(env, "GESTU_PRODUCT_ID") || "gestu_pro_monthly",
@@ -315,10 +430,25 @@ export function readConfig(env: Env): ProxyConfig {
     allowedPackageNames,
     proUpstreamBaseUrl: upstreamBaseUrl.replace(/\/+$/, ""),
     proUpstreamModelId: upstreamModelId,
+    ultraUpstreamModelId: readString(env, "ULTRA_UPSTREAM_MODEL_ID").trim(),
+    ultraMidOverflowModelId,
+    ultraMidOverflowThresholdMicroUsd,
     freeUpstreamBaseUrl: freeUpstreamBaseUrl.replace(/\/+$/, ""),
     freeUpstreamModelId,
     upstreamFallbackBaseUrl: fallbackBaseUrl,
     upstreamFallbackModelId: fallbackModelId,
+    proOverflowUpstreamBaseUrl,
+    proOverflowUpstreamModelId,
+    proOverflowThresholdMicroUsd,
+    ultraOverflowThresholdMicroUsd,
+    freeTasteWindowHours,
+    freeTasteCapMicroUsd,
+    demoUpstreamBaseUrl: readString(env, "DEMO_UPSTREAM_BASE_URL").replace(/\/+$/, "") || undefined,
+    demoUpstreamModelId: readString(env, "DEMO_UPSTREAM_MODEL_ID") || undefined,
+    demoReasoningEffort: readString(env, "DEMO_REASONING_EFFORT") || undefined,
+    demoMaxTokens: readOptionalInt(env, "DEMO_MAX_TOKENS"),
+    demoTurnsPerIp: readOptionalInt(env, "DEMO_TURNS_PER_IP"),
+    demoDailyGlobalLimit: readOptionalInt(env, "DEMO_DAILY_GLOBAL_LIMIT"),
     exposedModels: readList(env, "GESTU_EXPOSED_MODELS"),
     deviceLimit: readInt(env, "GESTU_DEVICE_LIMIT", DEFAULT_DEVICE_LIMIT),
     publicBaseUrl: publicBaseUrl.replace(/\/+$/, ""),
@@ -363,8 +493,16 @@ export function readServiceAccount(env: Env, options: { quiet?: boolean } = {}):
   return { clientEmail, privateKeyPem };
 }
 
-/** Returns the configured Pro upstream API key (`UPSTREAM_API_KEY`, `META_API_KEY`, `MODEL_API_KEY`, or legacy `DEEPSEEK_API_KEY`). */
+/**
+ * Returns the configured Pro upstream API key (`UPSTREAM_API_KEY`, `META_API_KEY`, `MODEL_API_KEY`, or legacy `DEEPSEEK_API_KEY`).
+ *
+ * With `PRO_UPSTREAM_KEY_SOURCE = "free"`, Pro authenticates with the Free route's credential
+ * instead: both tiers then share one Azure deployment and one key, without copying the secret.
+ */
 export function readUpstreamApiKey(env: Env): string {
+  if (readString(env, "PRO_UPSTREAM_KEY_SOURCE") === "free") {
+    return readFreeUpstreamApiKey(env);
+  }
   return (
     readString(env, "UPSTREAM_API_KEY") ||
     readString(env, "META_API_KEY") ||
@@ -376,6 +514,11 @@ export function readUpstreamApiKey(env: Env): string {
 /** Returns the configured fallback upstream API key, or falls back to the primary key. */
 export function readUpstreamFallbackApiKey(env: Env): string {
   return readString(env, "UPSTREAM_FALLBACK_API_KEY") || readUpstreamApiKey(env);
+}
+
+/** Returns the configured Pro overflow upstream API key, falling back to the Free/DeepSeek key. */
+export function readProOverflowApiKey(env: Env): string {
+  return readString(env, "PRO_OVERFLOW_API_KEY") || readFreeUpstreamApiKey(env) || readUpstreamApiKey(env);
 }
 
 /** True when the Pro upstream credential exists. Without it the Pro proxy cannot forward anything. */
@@ -422,6 +565,11 @@ export function readFreeRateLimiter(env: Env): FreeRateLimiterBinding | undefine
 /** Per-IP short window for the Free route, if bound. */
 export function readFreeIpRateLimiter(env: Env): FreeRateLimiterBinding | undefined {
   return env.FREE_IP_RATE_LIMITER;
+}
+
+/** Per-account short window for Pro managed image generation (10/60s), if bound. */
+export function readProImageRateLimiter(env: Env): FreeRateLimiterBinding | undefined {
+  return env.PRO_IMAGE_RATE_LIMITER;
 }
 
 /** The day-counter Durable Object, if bound. Absent means the KV fallback is used. */

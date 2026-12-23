@@ -123,7 +123,7 @@ export interface QuotaRecord {
 const KEY_PREFIX = "key:";
 const PURCHASE_PREFIX = "purchase:";
 const QUOTA_PREFIX = "quota:";
-const ACTIVE_KEYS_KEY = "index:active-keys";
+export const ACTIVE_KEYS_KEY = "index:active-keys";
 
 /** Months of quota history kept by the scheduled prune. Two is enough for a support question. */
 export const QUOTA_RETENTION_MONTHS = 2;
@@ -428,29 +428,43 @@ export function linkPurchaseTokenHash(record: KeyRecord, tokenHash: string): Key
  * deleting the index entries is what makes a later re-purchase mint a fresh key instead of
  * resurrecting the old one.
  */
-export async function revokeKey(kv: KVNamespace, keyId: string, status: SubscriptionStatusId, now: number): Promise<void> {
+export async function revokeKey(
+  kv: KVNamespace,
+  keyId: string,
+  status: SubscriptionStatusId,
+  now: number,
+  opts?: { skipIndexUpdate?: boolean },
+): Promise<void> {
   const record = await getKeyRecord(kv, keyId);
   if (record !== null) {
-    for (const tokenHash of record.purchaseTokenHashes ?? []) {
-      await deletePurchaseRecord(kv, tokenHash);
+    const tokenHashes = record.purchaseTokenHashes ?? [];
+    const devices = record.devices ?? [];
+    const alreadyTombstoned =
+      record.status === status && tokenHashes.length === 0 && devices.length === 0 && record.revokedAt > 0;
+    if (!alreadyTombstoned) {
+      if (tokenHashes.length > 0) {
+        await Promise.all(tokenHashes.map((tokenHash) => deletePurchaseRecord(kv, tokenHash)));
+      }
+      // Keep a tombstone: the slot still holds the record (so `/api/subscription-status` can explain
+      // *why* the key stopped), but `findKeyByVirtualKey` refuses a revoked record, so the credential
+      // is dead the moment this runs.
+      const tombstone: KeyRecord = {
+        ...record,
+        status,
+        revokedAt: now,
+        updatedAt: now,
+        purchaseTokenHashes: [],
+        devices: [],
+      };
+      await kv.put(keyRecordKey(keyId), JSON.stringify(tombstone));
     }
-    // Keep a tombstone: the slot still holds the record (so `/api/subscription-status` can explain
-    // *why* the key stopped), but `findKeyByVirtualKey` refuses a revoked record, so the credential
-    // is dead the moment this runs.
-    const tombstone: KeyRecord = {
-      ...record,
-      status,
-      revokedAt: now,
-      updatedAt: now,
-      purchaseTokenHashes: [],
-      devices: [],
-    };
-    await kv.put(keyRecordKey(keyId), JSON.stringify(tombstone));
   }
-  await removeActiveKey(kv, keyId);
+  if (!opts?.skipIndexUpdate) {
+    await removeActiveKey(kv, keyId);
+  }
 }
 
-/** Applies a status/expiry change from Play (RTDN or a fresh verification). */
+/** Applies a status/expiry change from Play (RTDN or a fresh verification) or licence sync. */
 export async function updateKeyStatus(
   kv: KVNamespace,
   keyId: string,
@@ -459,7 +473,20 @@ export async function updateKeyStatus(
 ): Promise<KeyRecord | null> {
   const record = await getKeyRecord(kv, keyId);
   if (record === null) return null;
-  const updated: KeyRecord = { ...record, ...patch, updatedAt: now };
+  const unchanged =
+    (patch.status === undefined || record.status === patch.status) &&
+    (patch.expiresAt === undefined || record.expiresAt === patch.expiresAt) &&
+    (patch.playState === undefined || record.playState === patch.playState) &&
+    (patch.latestOrderId === undefined || record.latestOrderId === patch.latestOrderId);
+  if (unchanged) return record;
+  const updated: KeyRecord = {
+    ...record,
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt } : {}),
+    ...(patch.playState !== undefined ? { playState: patch.playState } : {}),
+    ...(patch.latestOrderId !== undefined ? { latestOrderId: patch.latestOrderId } : {}),
+    updatedAt: now,
+  };
   await putKeyRecord(kv, updated);
   return updated;
 }
@@ -469,19 +496,50 @@ export async function updateKeyStatus(
 // ---------------------------------------------------------------------------------------------
 
 /**
+ * Applies a batched add/remove update to the maintenance index in a single KV read-modify-write.
+ *
+ * Skips the KV write completely when the resulting `keyIds` list is unchanged. If an id appears
+ * in both `add` and `remove`, `add` wins so an active key is never dropped accidentally.
+ */
+export async function updateActiveKeys(
+  kv: KVNamespace,
+  change: { add?: readonly string[]; remove?: readonly string[] },
+): Promise<void> {
+  const toAdd = [...new Set((change.add ?? []).filter((id) => id !== ""))];
+  const addSet = new Set(toAdd);
+  const toRemove = new Set((change.remove ?? []).filter((id) => id !== "" && !addSet.has(id)));
+  if (toAdd.length === 0 && toRemove.size === 0) return;
+
+  await mutateIndex(kv, (index) => {
+    const filtered = toRemove.size === 0 ? [...index.keyIds] : index.keyIds.filter((id) => !toRemove.has(id));
+    const present = new Set(filtered);
+    const nextKeyIds = [...filtered];
+    for (const id of toAdd) {
+      if (present.has(id)) continue;
+      if (nextKeyIds.length >= MAX_INDEXED_KEYS) {
+        console.warn("kv: maintenance index is full; pruning will skip new keys until it is pruned");
+        break;
+      }
+      nextKeyIds.push(id);
+      present.add(id);
+    }
+    if (
+      nextKeyIds.length === index.keyIds.length &&
+      nextKeyIds.every((id, idx) => id === index.keyIds[idx])
+    ) {
+      return null;
+    }
+    return { ...index, keyIds: nextKeyIds };
+  });
+}
+
+/**
  * Records a key id in the maintenance index.
  *
  * Best-effort: a failure here costs a prune opportunity, never access.
  */
 export async function rememberActiveKey(kv: KVNamespace, keyId: string): Promise<void> {
-  await mutateIndex(kv, (index) => {
-    if (index.keyIds.includes(keyId)) return null;
-    if (index.keyIds.length >= MAX_INDEXED_KEYS) {
-      console.warn("kv: maintenance index is full; pruning will skip new keys until it is pruned");
-      return null;
-    }
-    return { ...index, keyIds: [...index.keyIds, keyId] };
-  });
+  await updateActiveKeys(kv, { add: [keyId] });
 }
 
 /**
@@ -500,10 +558,7 @@ export async function rememberPeriod(kv: KVNamespace, periodId: string): Promise
 }
 
 export async function removeActiveKey(kv: KVNamespace, keyId: string): Promise<void> {
-  await mutateIndex(kv, (index) => {
-    if (!index.keyIds.includes(keyId)) return null;
-    return { ...index, keyIds: index.keyIds.filter((entry) => entry !== keyId) };
-  });
+  await updateActiveKeys(kv, { remove: [keyId] });
 }
 
 export async function readMaintenanceIndex(kv: KVNamespace): Promise<MaintenanceIndex> {

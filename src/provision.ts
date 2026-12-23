@@ -24,13 +24,24 @@ import type { Env, ProxyConfig } from "./config";
 import {
   DENIAL,
   MAX_PURCHASE_TOKENS,
+  PLAN_LITE,
+  PLAN_PRO,
+  PLAN_ULTRA,
+  PRODUCT_ID_LITE,
   PRODUCT_ID_PRO,
+  PRODUCT_ID_ULTRA,
+  PRODUCT_ID_ULTRA_YEARLY,
   STATUS,
+  tierForProductId,
   VIRTUAL_KEY_PREFIX,
   VIRTUAL_KEY_PREFIX_LEGACY,
 } from "./constants";
 import { acknowledgeSubscription, describeError, shortHash, verifySubscriptionPurchase } from "./google";
-import { DEFAULT_SOFT_CAP_MICRO_USD } from "./cost";
+import {
+  DEFAULT_LITE_SOFT_CAP_MICRO_USD,
+  DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD,
+  DEFAULT_SOFT_CAP_MICRO_USD,
+} from "./cost";
 import { retireFreeDeviceOnProUpgrade } from "./free";
 import { recordFunnelEventOnce } from "./funnel";
 import { callLicenceMeter, hasLiveLicenceMeter } from "./licence-meter";
@@ -114,20 +125,27 @@ export function parseProvisionRequest(raw: unknown): ProvisionRequest {
 /**
  * Supported Play subscription product IDs.
  *
- * Exactly one product exists (`gestu_pro_monthly`, with monthly and yearly base plans inside it),
- * plus whatever `GESTU_PRODUCT_ID` the deployment configures. A leftover three-tier product id is
- * *not* accepted: the Worker and the store must agree on one product or the Worker would be metering
- * a plan it does not know.
+ * Accepts `gestu_pro_monthly`, `gestu_lite_monthly`, `gestu_ultra_monthly`, and
+ * `gestu_ultra_yearly`, plus whatever `GESTU_PRODUCT_ID` the deployment configures.
  */
 export function supportedPlayProductIds(config: ProxyConfig): string[] {
-  const ids = new Set<string>([PRODUCT_ID_PRO]);
+  const ids = new Set<string>([
+    PRODUCT_ID_PRO,
+    PRODUCT_ID_LITE,
+    PRODUCT_ID_ULTRA,
+    PRODUCT_ID_ULTRA_YEARLY,
+  ]);
   if (config.productId.trim() !== "") ids.add(config.productId.trim());
   return [...ids];
 }
 
-/** True for any supported product; kept as a rank helper for choosing the "best" verified grant. */
+/** Rank helper for choosing the "best" verified grant when a user holds multiple purchases (Ultra > Pro > Lite). */
 function tierRankForProduct(productId: string): number {
-  return productId === PRODUCT_ID_PRO ? 1 : 0;
+  const tier = tierForProductId(productId);
+  if (tier === PLAN_ULTRA) return 3;
+  if (tier === PLAN_PRO) return 2;
+  if (tier === PLAN_LITE) return 1;
+  return 0;
 }
 
 /** A verified token plus everything the caller needs to record it. */
@@ -512,15 +530,40 @@ export async function handleProvisionKey(
   }
 
   const playLicenceId = record.licenceId || `play:${best.tokenHash}`;
-  const monthlyCapMicroUsd = config.monthlyCapMicroUsd ?? DEFAULT_SOFT_CAP_MICRO_USD;
+  const isUltraPlayGrant =
+    tierForProductId(best.grant.basePlanId) === PLAN_ULTRA ||
+    tierForProductId(verifiedProductId) === PLAN_ULTRA;
+  const isLitePlayGrant =
+    !isUltraPlayGrant &&
+    (tierForProductId(best.grant.basePlanId) === PLAN_LITE ||
+      tierForProductId(verifiedProductId) === PLAN_LITE);
+  const isUltraYearly =
+    isUltraPlayGrant &&
+    (best.grant.basePlanId.toLowerCase().includes("yearly") ||
+      best.grant.basePlanId.toLowerCase().includes("annual") ||
+      verifiedProductId.toLowerCase().includes("yearly") ||
+      verifiedProductId.toLowerCase().includes("annual"));
+  const effectivePlanId = isUltraPlayGrant
+    ? isUltraYearly
+      ? PRODUCT_ID_ULTRA_YEARLY
+      : PRODUCT_ID_ULTRA
+    : isLitePlayGrant
+      ? PRODUCT_ID_LITE
+      : verifiedProductId;
+  const monthlyCapMicroUsd = isUltraPlayGrant
+    ? (config.ultraOverflowThresholdMicroUsd ?? DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD)
+    : isLitePlayGrant
+      ? DEFAULT_LITE_SOFT_CAP_MICRO_USD
+      : (config.monthlyCapMicroUsd ?? DEFAULT_SOFT_CAP_MICRO_USD);
+  const effectiveDeviceLimit = isLitePlayGrant ? 1 : config.deviceLimit;
   const liveDo = hasLiveLicenceMeter(env);
-  // Link Free -> Pro on the same persistent deviceId: retire any live Free credential/seat so the
-  // upgraded install is not counted twice (once as Free and again as a Pro seat).
+  // Link Free -> Lite/Pro on the same persistent deviceId: retire any live Free credential/seat so the
+  // upgraded install is not counted twice (once as Free and again as a paid seat).
   const freeUpgrade = await retireFreeDeviceOnProUpgrade(env, parsed.deviceId, now);
 
   record = {
     ...record,
-    productId: verifiedProductId,
+    productId: effectivePlanId,
     status: best.grant.status,
     expiresAt: best.grant.expiresAt,
     playState: best.grant.playState,
@@ -535,18 +578,18 @@ export async function handleProvisionKey(
       deviceId: parsed.deviceId,
       keyId: record.keyId,
       status: record.status,
-      plan: verifiedProductId,
+      plan: effectivePlanId,
       periodEnd: record.expiresAt,
       notAfter: record.expiresAt,
       monthlyCapMicroUsd,
-      deviceLimit: config.deviceLimit,
+      deviceLimit: effectiveDeviceLimit,
       now,
     });
   }
   await putKeyRecord(env.PRO_KV, record);
 
   // PII-free funnel counter: recorded once per subscription so reinstalls or 2nd devices do not double-count.
-  await recordFunnelEventOnce(env, "pro_activated", playLicenceId, now);
+  await recordFunnelEventOnce(env, isLitePlayGrant ? "lite_activated" : "pro_activated", playLicenceId, now);
 
   // Acknowledging is best-effort by design: Google refunds unacknowledged purchases after three
   // days, so it matters, but a failure must never cost a paying user their key.

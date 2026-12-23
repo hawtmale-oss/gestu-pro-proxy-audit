@@ -8,7 +8,7 @@
 
 import { base64UrlDecode, sha256Hex } from "./base64";
 import type { Env, ProxyConfig } from "./config";
-import { PLAN_FREE, PLAN_PRO, PRODUCT_ID_BUSINESS, PRODUCT_ID_FREE, STATUS, tierForProductId } from "./constants";
+import { PLAN_FREE, PRODUCT_ID_BUSINESS, PRODUCT_ID_FREE, STATUS, tierForProductId } from "./constants";
 import type { SubscriptionStatusId } from "./constants";
 import { revokeLicence } from "./licence-provision";
 import {
@@ -20,15 +20,18 @@ import {
 import type { DecodedRtdn, RtdnPayload } from "./play";
 import { classifyRtdn, grantFromPurchase, hasLineItemForProduct, terminalStateFromNotification } from "./play";
 import {
-  isGrantActive,
+  effectiveTierCapsFor,
+  isFreePermanentPeriod,
+  isGrantActiveForTier,
   monthlyInputTokenLimitFor,
   monthlyOutputTokenLimitFor,
+  periodIdFor,
   readTierUsage,
   tokenLimitFor,
 } from "./quota";
 import type { QuotaSnapshot } from "./quota";
 import { badRequest, jsonResponse } from "./responses";
-import { presentedKey } from "./provision";
+import { presentedKey, supportedPlayProductIds } from "./provision";
 import { callLicenceMeter, hasLiveLicenceMeter } from "./licence-meter";
 import type { LicenceUsageSummary } from "./licence-meter";
 import {
@@ -100,7 +103,7 @@ export interface StatusResponse {
   expiresAt: number;
   message: string;
   quotaUnit?: "ppm" | "tokens";
-  quotaMode?: "normal" | "reduced";
+  quotaMode?: "normal" | "reduced" | "thinking_low";
   inputTokensUsed?: number;
   inputTokensLimit?: number;
   outputTokensUsed?: number;
@@ -195,7 +198,7 @@ export async function handleSubscriptionStatus(
   let quota: QuotaSnapshot;
   let quotaUnit: "ppm" | "tokens" =
     record.productId === PRODUCT_ID_FREE ? "tokens" : record.quotaUnit ?? (record.licenceId ? "ppm" : "tokens");
-  let quotaMode: "normal" | "reduced" = "normal";
+  let quotaMode: "normal" | "reduced" | "thinking_low" = "normal";
   let inputTokensUsed = 0;
   let inputTokensLimit = monthlyInputTokenLimitFor(record.productId);
   let outputTokensUsed = 0;
@@ -229,18 +232,25 @@ export async function handleSubscriptionStatus(
     const meterId = record.meterId ?? record.keyId;
     const combined = await readQuota(env.PRO_KV, meterId, tokenLimitFor(record.productId, config), now);
     const tierUsage = await readTierUsage(env.PRO_KV, meterId, now);
+    // Permanent-Free (from 2027-01) reports the thinking thresholds as its limits and
+    // `thinking_low` mode once crossed — the same vocabulary the DO summary returns — instead
+    // of the legacy hard caps. Earlier periods are unchanged.
+    const caps = effectiveTierCapsFor(tierUsage, record.productId, combined.periodId);
     quota = {
       periodId: combined.periodId,
       usedTokens: tierUsage.outputTokens,
-      limitTokens: monthlyOutputTokenLimitFor(record.productId),
+      limitTokens: caps.outputLimit,
       renewsAt: combined.renewsAt,
     };
+    quotaMode = caps.mode;
+    inputTokensLimit = caps.inputLimit;
+    outputTokensLimit = caps.outputLimit;
     inputTokensUsed = tierUsage.inputTokens;
     outputTokensUsed = tierUsage.outputTokens;
   }
 
   const status = statusForReport(record, now);
-  const entitled = isGrantActive(record.status, record.expiresAt, now);
+  const entitled = isGrantActiveForTier(record.status, record.expiresAt, now, record.productId);
   return jsonResponse(
     statusResponse({
       ok: true,
@@ -271,8 +281,9 @@ export async function handleSubscriptionStatus(
  * while it is (or was) entitled.
  */
 export function planForReport(record: KeyRecord, status: SubscriptionStatusId, entitled: boolean): string {
-  if (tierForProductId(record.productId) !== PLAN_PRO) return PLAN_FREE;
-  return entitled || wasEverEntitled(status) ? PLAN_PRO : PLAN_FREE;
+  const tier = tierForProductId(record.productId);
+  if (tier === PLAN_FREE) return PLAN_FREE;
+  return entitled || wasEverEntitled(status) ? tier : PLAN_FREE;
 }
 
 /**
@@ -282,7 +293,12 @@ export function planForReport(record: KeyRecord, status: SubscriptionStatusId, e
  * claiming a live plan, so this reports the state the timestamps actually imply.
  */
 function statusForReport(record: KeyRecord, now: number): SubscriptionStatusId {
+  // A permanent-Free key (periods from 2027-01) never reports `expired` from its stored trial
+  // expiry — the stored value is simply inapplicable post-grace, with no data migration.
+  const permanentFree =
+    tierForProductId(record.productId) === PLAN_FREE && isFreePermanentPeriod(periodIdFor(now));
   if (
+    !permanentFree &&
     (record.status === STATUS.ACTIVE || record.status === STATUS.GRACE || record.status === STATUS.CANCELED) &&
     record.expiresAt > 0 &&
     record.expiresAt <= now
@@ -485,7 +501,8 @@ export async function handleRtdn(
 
   const lineItems = verification.purchase.lineItems ?? [];
   const grant = grantFromPurchase(verification.purchase, now);
-  const productMatches = hasLineItemForProduct(lineItems, config.productId);
+  const supportedProducts = supportedPlayProductIds(config);
+  const productMatches = supportedProducts.some((id) => hasLineItemForProduct(lineItems, id));
 
   // A negative notification (refund/chargeback/voided/revoked) can arrive for a purchase that Play
   // now reports with **no line items at all** — the item is gone, not re-attributed. Refusing on a
@@ -493,7 +510,7 @@ export async function handleRtdn(
   // which is exactly the case a refund must end. So the product check only guards *granting*:
   // when Play still says entitled and the item cannot be attributed, nothing is changed.
   if (!productMatches && grant.entitled) {
-    console.warn(`rtdn: token ${shortHash(tokenHash)} has no line item for ${config.productId}; ignoring`);
+    console.warn(`rtdn: token ${shortHash(tokenHash)} has no line item for any supported product (${supportedProducts.join(", ")}); ignoring`);
     await markHandled(env, messageId);
     return jsonResponse({ ok: true, handled: "product_mismatch" });
   }

@@ -28,9 +28,24 @@ export interface HitDayResult {
   retryAfterSeconds: number;
 }
 
+export interface ReserveDayResult {
+  allowed: boolean;
+  used: number;
+  retryAfterSeconds: number;
+}
+
 export class AccessMeter extends DurableObject<Env> {
   /** Increments the current window's counter and answers whether the request is allowed. */
   async hitDay(input: HitDayInput): Promise<HitDayResult> {
+    const res = await this.reserveDay(input);
+    return { allowed: res.allowed, retryAfterSeconds: res.retryAfterSeconds };
+  }
+
+  /**
+   * Atomically reserves one slot in the current window up to `max`, returning the updated count.
+   * Call `refundDay` if the downstream work fails so failed upstream calls never burn a user turn.
+   */
+  async reserveDay(input: HitDayInput): Promise<ReserveDayResult> {
     const bucket = Math.floor(input.now / input.windowMs);
     const retryAfterSeconds = Math.max(
       1,
@@ -39,15 +54,26 @@ export class AccessMeter extends DurableObject<Env> {
     const key = `bucket:${bucket}`;
     const used = (await this.ctx.storage.get<number>(key)) ?? 0;
     if (used >= input.max) {
-      return { allowed: false, retryAfterSeconds };
+      return { allowed: false, used, retryAfterSeconds };
     }
-    await this.ctx.storage.put(key, used + 1);
+    const next = used + 1;
+    await this.ctx.storage.put(key, next);
     // Keep the current bucket and the previous one (a clock skew or a rollover edge can still read
     // it); anything older is dead weight for a window that is already over.
     if (used === 0) {
       await this.ctx.storage.delete(`bucket:${bucket - 2}`);
     }
-    return { allowed: true, retryAfterSeconds };
+    return { allowed: true, used: next, retryAfterSeconds };
+  }
+
+  /** Refunds one previously reserved slot in the current window (floored at 0). */
+  async refundDay(input: { windowMs: number; now: number }): Promise<{ used: number }> {
+    const bucket = Math.floor(input.now / input.windowMs);
+    const key = `bucket:${bucket}`;
+    const used = (await this.ctx.storage.get<number>(key)) ?? 0;
+    const next = Math.max(0, used - 1);
+    await this.ctx.storage.put(key, next);
+    return { used: next };
   }
 
   /** Reads the current window's count without incrementing. Operator/debug use. */

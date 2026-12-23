@@ -9,7 +9,7 @@ import {
   PRODUCT_ID_PRO,
   STATUS,
 } from "../src/constants";
-import { handleChatCompletions } from "../src/proxy";
+import { handleChatCompletions, handleImageGenerations } from "../src/proxy";
 import { newKeyRecord, putKeyRecord } from "../src/store";
 import { fakeKv } from "./fake-kv";
 
@@ -24,7 +24,19 @@ import { fakeKv } from "./fake-kv";
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 
 /** Every string that must never reach a client, in any casing. */
-const FORBIDDEN = ["deepseek", "gemini", "generativelanguage", "api.deepseek.com", "sk-upstream-secret", "vertex"];
+const FORBIDDEN = [
+  "deepseek",
+  "gemini",
+  "generativelanguage",
+  "api.deepseek.com",
+  "sk-upstream-secret",
+  "vertex",
+  "minimax",
+  "minimaxi",
+  "api.minimax.io",
+  "minimax-h3",
+  "cloudflare",
+];
 
 const env: Env = {
   PRO_KV: fakeKv(),
@@ -326,5 +338,111 @@ describe("upstream errors are sanitized before they reach a client", () => {
     expect(res.headers.get("x-goog-request-id")).toBeNull();
     expect(res.headers.get("x-deepseek-trace")).toBeNull();
     expect(res.headers.get("content-type")).toContain("application/json");
+  });
+
+  it("masks MiniMax/Cloudflare image-gen upstream errors as clean 503 with zero provider leakage", async () => {
+    const { vKey, kv } = await seed(PRODUCT_ID_PRO);
+    for (const [status, upstreamBody] of [
+      [401, JSON.stringify({ error: { message: "Invalid MiniMax key on api.minimax.io (2049)" } })],
+      [402, JSON.stringify({ error: { message: "Insufficient balance on minimaxi account (1008)" } })],
+      [429, JSON.stringify({ error: { message: "MiniMax-H3-Image rate limit exceeded on Cloudflare (1002)" } })],
+    ] as const) {
+      const binding = {
+        fetch: async () =>
+          new Response(upstreamBody, {
+            status,
+            headers: {
+              "content-type": "application/json",
+              server: "MiniMax",
+              "x-provider": "minimax-h3",
+            },
+          }),
+      } as unknown as Fetcher;
+      const localEnv: Env = {
+        ...env,
+        PRO_KV: kv,
+        IMAGE_GEN_API_KEY: "img-secret",
+        IMAGE_GEN: binding,
+      };
+      const res = await handleImageGenerations(
+        new Request("https://api.gestu.ca/v1/images/generations", {
+          method: "POST",
+          headers: { authorization: `Bearer ${vKey}`, "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "Alpine lake at sunrise" }),
+        }),
+        localEnv,
+        readConfig(localEnv),
+        NOW,
+      );
+      const body = await res.text();
+      expect(res.status).toBe(503);
+      expectNoLeak(res, { body, headers: JSON.stringify([...res.headers.entries()]) });
+    }
+  });
+
+  it("maps image moderation 400 to clean content_policy_violation and strips X-Internal-* headers on 200", async () => {
+    const { vKey, kv } = await seed(PRODUCT_ID_PRO);
+    const modBinding = {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "content_policy_violation",
+              message: "MiniMax-H3-Image at api.minimax.io blocked prompt (1026)",
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json", server: "MiniMax" } },
+        ),
+    } as unknown as Fetcher;
+    const modEnv: Env = { ...env, PRO_KV: kv, IMAGE_GEN_API_KEY: "img-secret", IMAGE_GEN: modBinding };
+    const modRes = await handleImageGenerations(
+      new Request("https://api.gestu.ca/v1/images/generations", {
+        method: "POST",
+        headers: { authorization: `Bearer ${vKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "unsafe prompt" }),
+      }),
+      modEnv,
+      readConfig(modEnv),
+      NOW,
+    );
+    const modText = await modRes.text();
+    expect(modRes.status).toBe(400);
+    expect((JSON.parse(modText) as { error: { code: string } }).error.code).toBe("content_policy_violation");
+    expectNoLeak(modRes, { body: modText, headers: JSON.stringify([...modRes.headers.entries()]) });
+
+    const okBinding = {
+      fetch: async () =>
+        new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+          status: 200,
+          headers: {
+            "content-type": "image/jpeg",
+            server: "Cloudflare-MiniMax",
+            "X-Internal-Cost-Micro-Usd": "21936",
+            "X-Internal-Images-Count": "1",
+            "X-Internal-Provider-Used": "minimax",
+          },
+        }),
+    } as unknown as Fetcher;
+    const okEnv: Env = { ...env, PRO_KV: kv, IMAGE_GEN_API_KEY: "img-secret", IMAGE_GEN: okBinding };
+    const okRes = await handleImageGenerations(
+      new Request("https://api.gestu.ca/v1/images/generations", {
+        method: "POST",
+        headers: { authorization: `Bearer ${vKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Ceramic cup on desk" }),
+      }),
+      okEnv,
+      readConfig(okEnv),
+      NOW,
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("content-type")).toBe("image/jpeg");
+    expect(okRes.headers.get("X-Internal-Cost-Micro-Usd")).toBeNull();
+    expect(okRes.headers.get("X-Internal-Images-Count")).toBeNull();
+    expect(okRes.headers.get("X-Internal-Provider-Used")).toBeNull();
+    expect(okRes.headers.get("server")).toBeNull();
+    const headerDump = JSON.stringify([...okRes.headers.entries()]).toLowerCase();
+    for (const needle of FORBIDDEN) {
+      expect(headerDump).not.toContain(needle);
+    }
   });
 });

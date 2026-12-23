@@ -135,16 +135,16 @@ describe("handleProvisionKey two-tier Play verification (Pro only)", () => {
       expect(freeBody.ok).toBe(false);
       expect(freeBody.reason).toBe("not_verified");
 
-      // 3. The retired Lite product id is refused: there is no Lite tier.
+      // 3. Gestu Lite product id is accepted as a supported Play product.
       const liteRes = await handleProvisionKey(
         new Request("https://api.gestu.ca/api/provision-key", provisionBody("gestu_lite_monthly", "tok-pro")),
         env,
         readConfig(env),
         NOW + 2000,
       );
-      const liteBody = (await liteRes.json()) as { ok: boolean; reason: string };
-      expect(liteBody.ok).toBe(false);
-      expect(liteBody.reason).toBe("not_verified");
+      const liteBody = (await liteRes.json()) as { ok: boolean; virtualKey?: string };
+      expect(liteBody.ok).toBe(true);
+      expect(liteBody.virtualKey).toBeTruthy();
 
       // 4. An unknown product id is denied.
       const badRes = await handleProvisionKey(

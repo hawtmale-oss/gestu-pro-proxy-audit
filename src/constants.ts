@@ -13,6 +13,8 @@
 
 /** Model alias the app asks for by id on the **Pro** route; rewritten to the configured upstream model. */
 export const MANAGED_MODEL_ALIAS = "gestu-pro-flash";
+/** Model alias the app asks for by id on the **Lite** route; rewritten to the configured upstream model. */
+export const LITE_MANAGED_MODEL_ALIAS = "gestu-lite-flash";
 
 /** Path the app posts to for a key; appended to `ACCOUNT_BASE_URL` by `HttpProKeyProvisioner`. */
 export const PROVISION_PATH = "/api/provision-key";
@@ -36,11 +38,17 @@ export const RTDN_PATH = "/api/rtdn";
 export const APPLE_ASN_PATH = "/api/apple-asn";
 export const PAYMENT_WEBHOOK_PATH = "/api/webhook/payment";
 export const HEALTH_PATH = "/health";
+/** Latest and minimum supported app version; never behind the version gate. */
+export const APP_VERSION_PATH = "/api/app-version";
 
 /** OpenAI-compatible surface the app's managed base URL (`https://api.gestu.ca/v1`) expects. */
 export const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
 export const IMAGES_GENERATIONS_PATH = "/v1/images/generations";
 export const MODELS_PATH = "/v1/models";
+/** Public website live-demo chat endpoint (strictly capped at 3 turns/IP/24h). */
+export const DEMO_CHAT_PATH = "/v1/demo/chat";
+/** Public website live-demo image endpoint (strictly capped at 1 H3 image/IP/24h). */
+export const DEMO_IMAGE_PATH = "/v1/demo/image";
 /**
  * Operator-only usage report (see `admin-usage.ts`).
  *
@@ -64,11 +72,42 @@ export const ADMIN_FUNNEL_PATH = "/admin/funnel";
 export const ADMIN_EXEMPT_PATH = "/admin/exempt";
 /** Operator ban list: `POST /admin/block` to add or remove, `GET` to ask about one handle. */
 export const ADMIN_BLOCK_PATH = "/admin/block";
+export const RELAY_PAIR_START_PATH = "/relay/pair/start";
+export const RELAY_PAIR_COMPLETE_PATH = "/relay/pair/complete";
+export const RELAY_PAIR_CLAIM_PATH = "/relay/pair/claim";
+/** Public desktop X25519 key lookup by code hash, so a phone can seal its pairing envelope. */
+export const RELAY_PAIR_PUBKEY_PATH = "/relay/pair/pubkey";
+export const RELAY_SEND_PATH = "/relay/send";
+export const RELAY_INBOX_PATH = "/relay/inbox";
+export const RELAY_ACK_PATH = "/relay/ack";
+export const RELAY_REVOKE_PATH = "/relay/revoke";
+/** Phone registers its UnifiedPush distributor endpoint against a paired device (Bearer mailbox secret). */
+export const RELAY_PUSH_REGISTER_PATH = "/relay/push/register";
+/** Desktop asks the relay to wake the phone (Bearer mailbox secret): sets the wake flag the
+ *  in-app daemon long-poll observes, and POSTs the registered distributor endpoint if any. */
+export const RELAY_PUSH_NOTIFY_PATH = "/relay/push/notify";
+/** Phone daemon long-polls for wake knocks (Bearer mailbox secret); holds up to `timeout_ms`. */
+export const RELAY_WAKE_PATH = "/relay/wake";
+/** Bot ingress prefix: POST /relay/bot/hook/{alias}/{secret} (Slack/GitHub/generic). */
+export const RELAY_BOT_HOOK_PREFIX = "/relay/bot/hook/";
+/** Desktop drains its bot queue here (device-authenticated, like inbox). */
+export const RELAY_BOT_DRAIN_PATH = "/relay/bot/drain";
+/** Desktop posts a finished-job reply back to a Slack response_url (device-authenticated). */
+export const RELAY_BOT_REPLY_PATH = "/relay/bot/reply";
 
 /** Default upstream for Pro managed image generation (`gestu-image-gen` Worker). */
 export const DEFAULT_IMAGE_GEN_BASE_URL = "https://images.gestu.ca";
+/** Brand-neutral model aliases exposed on the Pro managed image generation route. */
+export const MANAGED_IMAGE_MODEL_ALIAS = "gestu-image-pro";
+export const MANAGED_IMAGE_FAST_ALIAS = "gestu-image-fast";
+/** Maximum request body size accepted by POST /v1/images/generations (64 KiB). */
+export const MAX_IMAGE_REQUEST_BODY_BYTES = 64 * 1024;
+/** Maximum prompt length accepted by POST /v1/images/generations. */
+export const MAX_IMAGE_PROMPT_LENGTH = 2000;
+/** Conservative 1K/2K fallback cost per managed image in µUSD when internal header is absent. */
+export const DEFAULT_IMAGE_COST_MICRO_USD = 23_500;
 /** Monthly Fair Use image generation cap per Pro account. */
-export const PRO_MONTHLY_IMAGE_LIMIT = 200;
+export const PRO_MONTHLY_IMAGE_LIMIT = 50;
 /** Per-minute image generation burst limit per Pro account. */
 export const PRO_IMAGE_RATE_LIMIT_PER_MINUTE = 10;
 
@@ -127,10 +166,15 @@ export const QUOTA_UNIT_TOKENS = "tokens";
 
 /** Maximum request body size accepted by POST /v1/chat/completions (6 MiB, accommodates 1M context window). */
 export const MAX_REQUEST_BODY_BYTES = 6 * 1024 * 1024;
-/** Maximum completion tokens allowed in normal mode on Pro (384K). */
+/**
+ * Maximum completion tokens allowed in normal mode on Pro (384K), matching the client's
+ * `PAID_MAX_COMPLETION_TOKENS` and DeepSeek-V4.1-Flash's published 384K max output.
+ */
 export const MAX_COMPLETION_TOKENS = 384_000;
-/** Maximum completion tokens allowed on Free tier. */
-export const FREE_MAX_COMPLETION_TOKENS = 64_000;
+/** Maximum completion tokens allowed on Free tier (96K). */
+export const FREE_MAX_COMPLETION_TOKENS = 96_000;
+/** Maximum completion tokens allowed on Lite tier (96K). */
+export const LITE_MAX_COMPLETION_TOKENS = 96_000;
 /** Maximum completion tokens allowed in reduced (degraded) mode after soft cap is reached. */
 export const REDUCED_MODE_MAX_TOKENS = 4_096;
 
@@ -159,13 +203,19 @@ export const STATUS = {
 
 export type SubscriptionStatusId = (typeof STATUS)[keyof typeof STATUS];
 
-/** `ProPlan.id`. Gestu sells exactly two tiers: `free` and `pro`. */
+/** `ProPlan.id`. Gestu managed routes serve three tiers: `free`, `lite`, and `pro`. */
 export const PLAN_FREE = "free";
+export const PLAN_LITE = "lite";
 export const PLAN_PRO = "pro";
+export const PLAN_ULTRA = "ultra";
+export const ULTRA_MANAGED_MODEL_ALIAS = "gestu-ultra";
+export const PRODUCT_ID_ULTRA = "gestu_ultra_monthly";
+export const PRODUCT_ID_ULTRA_YEARLY = "gestu_ultra_yearly";
 
-export type PlanTier = "free" | "pro";
+export type PlanTier = "free" | "lite" | "pro" | "ultra";
 
 export const PRODUCT_ID_FREE = "gestu_free";
+export const PRODUCT_ID_LITE = "gestu_lite_monthly";
 export const PRODUCT_ID_PRO = "gestu_pro_monthly";
 
 /** Default Free trial duration per device: 7 days (paired with the $0.50 per-user cost cap). */
@@ -180,15 +230,23 @@ export const FREE_MONTHLY_OUTPUT_TOKENS = 200_000;
  * above what US$0.50 buys at cached DeepSeek rates and are never shown as a fixed number to users.
  */
 export const FREE_MONTHLY_INPUT_TOKENS = 15_000_000;
-/** Free per-request window: 200,000 input + 64,000 output. The per-user US$0.50 budget still bounds spend. */
-export const FREE_MAX_REQUEST_TOKENS = 264_000;
-export const FREE_MAX_INPUT_TOKENS = 200_000;
+/** Free per-request window: 500,000 input + 96,000 output. The per-user US$0.50 budget still bounds spend. */
+export const FREE_MAX_REQUEST_TOKENS = 596_000;
+export const FREE_MAX_INPUT_TOKENS = 500_000;
+
+/** Lite ($4.99/mo) monthly safety caps & per-request window (500K input + 96K output). Primary metering is $3.00 soft / $4.00 hard cap. */
+export const LITE_MONTHLY_OUTPUT_TOKENS = 750_000;
+export const LITE_MONTHLY_INPUT_TOKENS = 50_000_000;
+export const LITE_MONTHLY_TOTAL_TOKENS = LITE_MONTHLY_OUTPUT_TOKENS + LITE_MONTHLY_INPUT_TOKENS;
+export const LITE_MAX_REQUEST_TOKENS = 596_000;
+export const LITE_MAX_INPUT_TOKENS = 500_000;
 
 export const PRO_MONTHLY_OUTPUT_TOKENS = 1_500_000;
 export const PRO_MONTHLY_INPUT_TOKENS = 100_000_000;
 
 /**
- * 1,000,000 (1M) total context window ceiling and up to 384,000 (384K) max output tokens per request on Pro.
+ * 1,000,000 (1M) total context window ceiling and up to 128,000 (128K) max output tokens per request on Pro
+ * (`MAX_COMPLETION_TOKENS`, Azure's output limit for DeepSeek-V4.1-Flash).
  */
 export const PAID_MAX_INPUT_TOKENS = 1_000_000;
 export const PAID_MAX_REQUEST_TOKENS = 1_000_000;
@@ -199,15 +257,30 @@ export const FREE_MONTHLY_TOTAL_TOKENS = FREE_MONTHLY_OUTPUT_TOKENS + FREE_MONTH
 /**
  * Resolves a Play product id, licence plan id or `ProPlan` id to the server-enforced plan tier.
  * Unknown or empty identifiers fail closed to `"free"`.
- *
- * Exactly two tiers exist. Anything naming `pro` (the Play product, a business licence, a
- * `gestu_pro_licence` seat) is Pro; everything else is Free.
  */
 export function tierForProductId(productId: string | undefined | null): PlanTier {
   if (typeof productId !== "string") return PLAN_FREE;
   const normalized = productId.trim().toLowerCase();
+  if (
+    normalized === PRODUCT_ID_ULTRA ||
+    normalized === PRODUCT_ID_ULTRA_YEARLY ||
+    normalized === "gestu-ultra-monthly" ||
+    normalized === "gestu-ultra-yearly" ||
+    normalized === "gestu_ultra_licence" ||
+    normalized === PLAN_ULTRA
+  ) {
+    return PLAN_ULTRA;
+  }
   if (normalized === "" || normalized === PRODUCT_ID_FREE || normalized === PLAN_FREE) {
     return PLAN_FREE;
+  }
+  if (
+    normalized === PRODUCT_ID_LITE ||
+    normalized === "gestu-lite-monthly" ||
+    normalized === "gestu_lite_licence" ||
+    normalized === PLAN_LITE
+  ) {
+    return PLAN_LITE;
   }
   if (
     normalized === PRODUCT_ID_PRO ||
@@ -218,6 +291,7 @@ export function tierForProductId(productId: string | undefined | null): PlanTier
     return PLAN_PRO;
   }
   const segments = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  if (segments.includes(PLAN_LITE)) return PLAN_LITE;
   return segments.includes(PLAN_PRO) ? PLAN_PRO : PLAN_FREE;
 }
 

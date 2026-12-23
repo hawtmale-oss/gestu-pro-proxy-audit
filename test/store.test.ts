@@ -1,16 +1,23 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/base64";
 import { STATUS } from "../src/constants";
 import { isGrantActive } from "../src/quota";
 import {
+  ACTIVE_KEYS_KEY,
   bindDevice,
   deviceLimitFor,
+  getKeyRecord,
   linkPurchaseTokenHash,
   newKeyRecord,
   purchaseTokenHash,
+  putKeyRecord,
   quotaRecordKey,
+  readMaintenanceIndex,
   readQuota,
   recordUsage,
+  revokeKey,
+  updateActiveKeys,
+  updateKeyStatus,
 } from "../src/store";
 import type { KeyRecord } from "../src/store";
 import { fakeKv } from "./fake-kv";
@@ -274,5 +281,80 @@ describe("quota recording and concurrent usage updates", () => {
     // Usage deltas for stale period should be cleaned up
     const listResult = await kv.list({ prefix: `quota:usage:${keyId}:${stalePeriod}:` });
     expect(listResult.keys).toHaveLength(0);
+  });
+});
+
+describe("KV write-amplification guards (updateKeyStatus, revokeKey, updateActiveKeys)", () => {
+  it("updateKeyStatus performs 0 KV writes when status and expiresAt are unchanged, and writes when changed", async () => {
+    const kv = fakeKv();
+    const record = makeRecord({ keyId: "k-unchanged", status: STATUS.ACTIVE, expiresAt: 5_000_000 });
+    await putKeyRecord(kv, record);
+
+    const putSpy = vi.spyOn(kv, "put");
+
+    const unchanged = await updateKeyStatus(
+      kv,
+      "k-unchanged",
+      { status: STATUS.ACTIVE, expiresAt: 5_000_000 },
+      9_999,
+    );
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(unchanged?.updatedAt).toBe(record.updatedAt);
+
+    const changed = await updateKeyStatus(
+      kv,
+      "k-unchanged",
+      { status: STATUS.ACTIVE, expiresAt: 6_000_000 },
+      10_000,
+    );
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(changed?.expiresAt).toBe(6_000_000);
+    expect(changed?.updatedAt).toBe(10_000);
+  });
+
+  it("updateActiveKeys batches add+remove into 1 KV write and skips writing when unchanged", async () => {
+    const kv = fakeKv();
+    const putSpy = vi.spyOn(kv, "put");
+
+    await updateActiveKeys(kv, { add: ["k1", "k2"] });
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect((await readMaintenanceIndex(kv)).keyIds).toEqual(["k1", "k2"]);
+
+    // No-op: already present and absent removals -> 0 writes
+    putSpy.mockClear();
+    await updateActiveKeys(kv, { add: ["k1"], remove: ["k999"] });
+    expect(putSpy).not.toHaveBeenCalled();
+
+    // Simultaneous add + remove -> 1 write
+    await updateActiveKeys(kv, { add: ["k3", "k4"], remove: ["k1"] });
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect((await readMaintenanceIndex(kv)).keyIds).toEqual(["k2", "k3", "k4"]);
+  });
+
+  it("revokeKey is idempotent on already-tombstoned records and honours skipIndexUpdate", async () => {
+    const kv = fakeKv();
+    const record = makeRecord({ keyId: "k-rev", status: STATUS.ACTIVE });
+    await putKeyRecord(kv, record);
+    await updateActiveKeys(kv, { add: ["k-rev"] });
+
+    const putSpy = vi.spyOn(kv, "put");
+
+    await revokeKey(kv, "k-rev", STATUS.REVOKED, 20_000, { skipIndexUpdate: true });
+    // Wrote tombstone only; index untouched
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).toHaveBeenCalledWith("key:k-rev", expect.any(String));
+    expect((await readMaintenanceIndex(kv)).keyIds).toEqual(["k-rev"]);
+
+    // Second revoke on already-tombstoned record with skipIndexUpdate -> 0 writes
+    putSpy.mockClear();
+    await revokeKey(kv, "k-rev", STATUS.REVOKED, 30_000, { skipIndexUpdate: true });
+    expect(putSpy).not.toHaveBeenCalled();
+    expect((await getKeyRecord(kv, "k-rev"))?.revokedAt).toBe(20_000);
+
+    // Calling without skipIndexUpdate removes from ACTIVE_KEYS_KEY without rewriting tombstone
+    await revokeKey(kv, "k-rev", STATUS.REVOKED, 40_000);
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).toHaveBeenCalledWith(ACTIVE_KEYS_KEY, expect.any(String));
+    expect((await readMaintenanceIndex(kv)).keyIds).toEqual([]);
   });
 });

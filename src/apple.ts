@@ -115,7 +115,7 @@ export function grantFromAppleTransaction(
 export function verifyAppleTransaction(
   token: string,
   expectedBundleId: string,
-  expectedProductId: string,
+  expectedProductId: string | readonly string[],
   now: number,
 ): { ok: true; grant: AppleGrant } | { ok: false; reason: string; message: string } {
   try {
@@ -132,11 +132,14 @@ export function verifyAppleTransaction(
       };
     }
 
-    if (payload.productId !== expectedProductId) {
+    const allowedProducts = Array.isArray(expectedProductId)
+      ? expectedProductId
+      : [expectedProductId];
+    if (!allowedProducts.includes(payload.productId)) {
       return {
         ok: false,
         reason: DENIAL.INVALID_TOKEN,
-        message: `Product ID mismatch: expected ${expectedProductId}, got ${payload.productId}`,
+        message: `Product ID mismatch: expected ${allowedProducts.join(" or ")}, got ${payload.productId}`,
       };
     }
 

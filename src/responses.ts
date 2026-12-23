@@ -29,7 +29,7 @@ export function corsHeaders(allowedOrigins: string[], requestOrigin: string | nu
   }
   return {
     "access-control-allow-origin": requestOrigin,
-    "access-control-allow-headers": "authorization, content-type, x-gestu-subscription",
+    "access-control-allow-headers": "authorization, content-type, x-gestu-subscription, x-gestu-background",
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-max-age": "600",
     vary: "origin",
@@ -106,7 +106,7 @@ export interface QuotaHeaderInput {
   periodId: string;
   renewsAt: number;
   unit?: "ppm" | "tokens";
-  mode?: "normal" | "reduced";
+  mode?: "normal" | "reduced" | "thinking_low";
   inputTokensUsed?: number;
   inputTokensLimit?: number;
   outputTokensUsed?: number;

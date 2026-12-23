@@ -41,6 +41,8 @@ export function createUsageCollector(): UsageCollector {
   let completionTokens = 0;
   let cacheHitTokens = 0;
   let cacheMissTokens = 0;
+  let cacheWriteTokens = 0;
+  let cacheWrite12hTokens = 0;
   let seen = false;
   return {
     add(usage: unknown): void {
@@ -57,6 +59,8 @@ export function createUsageCollector(): UsageCollector {
       completionTokens = Math.max(completionTokens, completion);
       cacheHitTokens = Math.max(cacheHitTokens, detailed.cacheHitTokens);
       cacheMissTokens = Math.max(cacheMissTokens, detailed.cacheMissTokens);
+      cacheWriteTokens = Math.max(cacheWriteTokens, detailed.cacheWriteTokens ?? 0);
+      cacheWrite12hTokens = Math.max(cacheWrite12hTokens, detailed.cacheWrite12hTokens ?? 0);
       seen = true;
     },
     total(): number {
@@ -73,6 +77,7 @@ export function createUsageCollector(): UsageCollector {
         completionTokens,
         cacheHitTokens: hit,
         cacheMissTokens: miss,
+        ...(cacheWriteTokens ? { cacheWriteTokens, cacheWrite12hTokens } : {}),
       };
     },
     hasUsage(): boolean {
@@ -273,20 +278,42 @@ export function sanitizedSseErrorPayload(payload: string): string | null {
   return "error" in (parsed as Record<string, unknown>) ? GENERIC_SSE_ERROR_FRAME : null;
 }
 
+export interface ModelAliasRewriterOptions {
+  /**
+   * When true, ensures a non-blank `reasoning_content` chunk precedes any streamed `tool_calls`
+   * chunk on responses that emitted no reasoning delta (e.g. Pro/Ultra everyday/overflow calls on
+   * `muse-ember-1.1`), preventing stock DeepSeek-dialect clients from silently re-asking twice per
+   * tool iteration.
+   */
+  ensureToolCallReasoning?: boolean;
+}
+
+const FALLBACK_TOOL_REASONING = "Using tools.";
+
+function hasNonBlankReasoningText(obj: Record<string, unknown>): boolean {
+  const rc = obj["reasoning_content"];
+  if (typeof rc === "string" && rc.trim() !== "") return true;
+  const r = obj["reasoning"];
+  if (typeof r === "string" && r.trim() !== "") return true;
+  return false;
+}
+
 /**
  * Rewrites the `model` field of each SSE data frame from the upstream model name back to the
- * app-facing id, and replaces any upstream error frame with a generic Gestu one.
- *
- * The app selects the model by id (`gestu-pro-flash`, `gemini-3.5-flash-lite`) and the upstream is
- * called with its own id; the OpenAI dialect echoes the model in every chunk. Routing chunks
- * textually rather than re-serialising them keeps the payload byte-identical everywhere else —
- * except an error frame, which must never be forwarded because it is the one place a provider name,
- * host or credential fragment would reach a customer.
+ * app-facing id, replaces any upstream error frame with a generic Gestu one, and optionally
+ * injects a fallback `reasoning_content` delta before the first `tool_calls` delta when the
+ * upstream emitted no reasoning trace.
  */
-export function createModelAliasRewriter(upstreamModel: string, alias: string): TransformStream<Uint8Array, Uint8Array> {
+export function createModelAliasRewriter(
+  upstreamModel: string,
+  alias: string,
+  options: ModelAliasRewriterOptions = {},
+): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  const ensureToolCallReasoning = options.ensureToolCallReasoning === true;
   let buffer = "";
+  let sawReasoning = false;
   const needle = `"model":"${upstreamModel}"`;
   const replacement = `"model":"${alias}"`;
 
@@ -298,7 +325,61 @@ export function createModelAliasRewriter(upstreamModel: string, alias: string): 
         return `data: ${safePayload}`;
       }
     }
-    return line.includes(needle) ? line.split(needle).join(replacement) : line;
+    const rewrittenLine = line.includes(needle) ? line.split(needle).join(replacement) : line;
+    if (!ensureToolCallReasoning || sawReasoning || value === null) {
+      return rewrittenLine;
+    }
+    const rewrittenValue = dataLineValue(rewrittenLine);
+    if (
+      rewrittenValue === null ||
+      rewrittenValue === "" ||
+      rewrittenValue === "[DONE]" ||
+      (!rewrittenValue.includes("reasoning") && !rewrittenValue.includes("tool_calls"))
+    ) {
+      return rewrittenLine;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rewrittenValue);
+    } catch {
+      return rewrittenLine;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return rewrittenLine;
+    }
+    const record = parsed as Record<string, unknown>;
+    const choices = Array.isArray(record["choices"]) ? record["choices"] : [];
+    for (const item of choices) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const choice = item as Record<string, unknown>;
+      const delta =
+        choice["delta"] !== null && typeof choice["delta"] === "object" && !Array.isArray(choice["delta"])
+          ? (choice["delta"] as Record<string, unknown>)
+          : null;
+      if (delta === null) continue;
+      if (hasNonBlankReasoningText(delta)) {
+        sawReasoning = true;
+        return rewrittenLine;
+      }
+      if (Array.isArray(delta["tool_calls"]) && delta["tool_calls"].length > 0 && !sawReasoning) {
+        sawReasoning = true;
+        const synthetic = {
+          id: typeof record["id"] === "string" ? record["id"] : "chatcmpl-gestu",
+          object: typeof record["object"] === "string" ? record["object"] : "chat.completion.chunk",
+          created: typeof record["created"] === "number" ? record["created"] : Math.floor(Date.now() / 1000),
+          model: typeof record["model"] === "string" ? record["model"] : alias,
+          choices: [
+            {
+              index: typeof choice["index"] === "number" ? choice["index"] : 0,
+              delta: { role: "assistant", reasoning_content: FALLBACK_TOOL_REASONING },
+              finish_reason: null,
+            },
+          ],
+        };
+        return `data: ${JSON.stringify(synthetic)}\n\n${rewrittenLine}`;
+      }
+    }
+    return rewrittenLine;
   };
 
   return new TransformStream<Uint8Array, Uint8Array>({
@@ -316,6 +397,41 @@ export function createModelAliasRewriter(upstreamModel: string, alias: string): 
       controller.enqueue(encoder.encode(sanitizeLine(tail)));
     },
   });
+}
+
+/**
+ * Ensures a non-streaming Chat Completions JSON body carrying `tool_calls` also carries non-blank
+ * `reasoning_content` when the upstream omitted reasoning, matching `responsesJsonToChatCompletion`.
+ */
+export function ensureToolCallReasoningInJsonBody(body: string): string {
+  if (!body.includes('"tool_calls"')) return body;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return body;
+    const record = parsed as Record<string, unknown>;
+    const choices = Array.isArray(record["choices"]) ? record["choices"] : [];
+    let modified = false;
+    for (const item of choices) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const choice = item as Record<string, unknown>;
+      const message =
+        choice["message"] !== null && typeof choice["message"] === "object" && !Array.isArray(choice["message"])
+          ? (choice["message"] as Record<string, unknown>)
+          : null;
+      if (message === null) continue;
+      if (
+        Array.isArray(message["tool_calls"]) &&
+        message["tool_calls"].length > 0 &&
+        !hasNonBlankReasoningText(message)
+      ) {
+        message["reasoning_content"] = FALLBACK_TOOL_REASONING;
+        modified = true;
+      }
+    }
+    return modified ? JSON.stringify(record) : body;
+  } catch {
+    return body;
+  }
 }
 
 /** The alias the app expects in a response body, or the upstream id when it is already the alias. */

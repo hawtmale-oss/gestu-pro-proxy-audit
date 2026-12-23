@@ -4,13 +4,48 @@ The standalone, auditable Cloudflare Worker gateway for Gestu's managed cloud ti
 `https://api.gestu.ca/v1`. This directory is intentionally self-contained so privacy-conscious
 users and reviewers can publish and audit it as a read-only public repository in under 5 minutes.
 
+## Upcoming Gestu Ultra ($14.99 USD per month)
+
+The proxy accepts a server-issued virtual key whose verified plan is `gestu_ultra_monthly`
+or `ultra`. Billing and purchase flows remain separate. Sending a model name alone cannot
+upgrade a subscription. After activation, a client can send this request from PowerShell.
+
+```powershell
+$body = @{
+    model = 'gestu-ultra'
+    messages = @(@{ role = 'user'; content = 'Reply with OK.' })
+    reasoning_effort = 'medium'
+} | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post -Uri 'https://api.gestu.ca/v1/chat/completions' -Headers @{
+    Authorization = "Bearer $env:GESTU_ULTRA_VIRTUAL_KEY"
+} -ContentType 'application/json' -Body $body
+```
+
+`ULTRA_UPSTREAM_MODEL_ID` selects the Azure GPT-6.3 Astra deployment `gpt-6.3-astra-1`.
+An empty value disables Ultra (HTTP 503). The Worker uses the Pro Azure credential
+and appends `/responses` to `UPSTREAM_BASE_URL`. The deployment's entry in `GESTU_PRICE_TABLE` uses
+[Azure Global Standard pricing](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-3-astra-is-broadly-available-in-microsoft-foundry/4582566).
+Above 272,000 total input tokens the entire request uses long-context rates.
+Reported 30-minute and 12-hour writes replace ordinary input charges for those tokens.
+When write counts are absent, uncached tokens use the ordinary input rate.
+Provision the monthly spend allowance separately through the trusted entitlement service.
+
+Reasoning defaults to medium and cannot exceed medium. Low, minimal, none and
+disabled thinking map to low on Astra. Each UTC month, Pro starts on Sol and Ultra
+starts on Astra. At $7 of completed frontier requests the next chat goes to DeepSeek
+with High reasoning for Pro and Max for Ultra. There is no $10 chat cutoff.
+Send `x-gestu-background: 1` for background work. These calls and frontier outages
+also use DeepSeek. DeepSeek and images do not reduce the frontier balance.
+Previously stored licence balances start with the legacy chat estimate excluding images.
+KV-only records start tracking costs when this version is deployed.
+
 ## Privacy & Verification Guide (5-Minute Audit)
 
 1. **Zero prompt or response logging (metadata-only):**
    - Every `console.*` call in `src/` emits only operational metadata (status codes, truncated
      hashed key/meter IDs, and integer token counts).
    - The single per-completion telemetry line is `reportUsageTelemetry()` in `src/proxy.ts`, which
-     logs strictly `{evt, at, meter, tier, product, prompt, completion, cacheHit, cacheMiss, total}`.
+     logs strictly `{evt, at, meter, tier, product, prompt, completion, cacheHit, cacheMiss, total, exempt}`.
    - Request bodies (`messages`), assistant outputs, raw virtual keys, and raw client IPs are never
      logged.
 2. **Zero prompt or response storage:**
@@ -21,6 +56,10 @@ users and reviewers can publish and audit it as a read-only public repository in
    - **Cloudflare D1 (`FUNNEL_DB`)** stores only 4 daily UTC aggregate integers
      (`trial_started`, `trial_cap_hit`, `pro_activated`, `day7_active`) — zero user IDs, zero
      device IDs, zero IPs, and zero prompt content (see `migrations/0001_funnel_metrics.sql`).
+   - **Workers Analytics Engine (`USAGE_ANALYTICS` → `gestu_usage`)** stores only per-request
+     metadata (`tier`, `productId`, `licenceId`, hashed `meterId`, `standard`/`exempt` tag) and
+     integer token counts (`prompt`, `completion`, `total`, `cacheHit`, `cacheMiss`, timestamp) for
+     90-day throughput analysis — zero prompt or response content.
 3. **Upstream Zero Data Retention (ZDR) posture:**
    - This Worker is a streaming TLS pass-through (`streamedCompletion()` in `src/proxy.ts`). Prompts
      are forwarded directly to the configured OpenAI-compatible upstream LLM API over HTTPS and
@@ -30,17 +69,19 @@ users and reviewers can publish and audit it as a read-only public repository in
      and credentials via `wrangler secret put` (never committed). Gestu's production deployment
      routes managed traffic only to upstream providers configured under Zero Data Retention (ZDR)
      API terms so prompts are not stored or used for model training.
-4. **Per-user Free trial limits (no low `$25/day` global kill switch):**
-   - Free trial users are governed by **per-user trial limits** — a **7-day trial window**
-     (`GESTU_FREE_TRIAL_DAYS`, default `7`, persisted per device hash so reinstalls do not reset
-     the clock) **or** a **$0.50 USD per-user cost cap** (`DEFAULT_FREE_MONTHLY_CAP_MICRO_USD = 500_000`
-     µUSD in `src/cost.ts`), whichever comes first.
-   - A separate, high **emergency abuse guardrail** (`GESTU_FREE_EMERGENCY_DAILY_CAP_USD`, default
-     `$500/day`, configurable or set to `"0"`/`"off"` to disable) exists solely to stop distributed
-     bot-farm attacks — normal launch cohorts of 200–350 daily testers will never trip
-     `503 free_capacity_reached`.
-   - Pro subscribers ($14.99/mo) are never affected by Free limits and are metered independently
-     ($10.00/mo soft cap → efficiency mode, $15.00/mo hard stop).
+4. **Permanent Free from period 2026-12 (no low `$25/day` global kill switch):**
+   - Free includes **$1 per device per UTC month**. Thinking drops from High to Low
+     (`thinking_low`) at 1.5M input or 500K output tokens. At $1, requests return 429 until rollover.
+   - All Free devices share **$10 per UTC day** (`GESTU_FREE_EMERGENCY_DAILY_CAP_USD`).
+     At the limit, requests return `503 free_capacity_reached` until midnight UTC.
+     Both checks use posted usage. In-flight requests can overshoot the thresholds.
+   - Pro subscribers ($7.99/mo) are never affected by Free limits and are metered independently
+     against their own monthly frontier allowance. Pro's flagship model
+     (`gpt-6.2-sol-Pro`, medium effort) hands over to the everyday model
+     (`DeepSeek-V4.1-Flash-1017`) after **$7.00 of frontier spend** (images excluded), for prompts over
+     200K tokens, for background work (`x-gestu-background: 1`), or when the flagship returns
+     429/5xx or no answer; responses carry `X-Gestu-Pro-Route: flagship|everyday`. Business licences
+     keep their own **$150/mo** hard stop, independent of the Pro valve.
 
 ---
 
@@ -52,7 +93,8 @@ users and reviewers can publish and audit it as a read-only public repository in
    provider credential — for Play subscribers, for organisational licences, and for the Free
    managed trial (device-bound, no purchase);
 3. **Meters** each key in Durable Object SQLite spend-PPM against its tier budget
-   (**Free trial: 7-day window or $0.50 USD per-user cap; Pro: $10.00 USD soft / $15.00 USD hard**);
+   (**Free: $1 per month from 2026-12
+   (pre-2026-12: 7-day/$0.50 legacy); Lite: $4.00 hard valve; Pro and Ultra: $7 frontier allowance, Business: $150**);
 4. **Proxies** `POST /v1/chat/completions` to the configured ZDR upstream — streaming the answer
    straight through while counting tokens/cost, and **sanitizing every upstream error** so no
    provider name, host, key or provider error body ever reaches a client;
@@ -105,10 +147,11 @@ app ── POST /api/provision-free-token ──▶ {deviceId, packageName, appV
                                           rate limit: 12/hour per IP+device (429 + Retry-After)
                                           mint gsk_…, record productId=gestu_free,
                                           meterId = hash(deviceId)  ← stable across reinstalls
-        ◀── {ok, virtualKey, plan:"free", quotaLimit:200000, quotaPeriod, quotaRenewsAt, …}
+        ◀── {ok, virtualKey, plan:"free", quotaLimit:500000, quotaPeriod, quotaRenewsAt, …}
 ```
 
-A Free key expires only at the month (the allowance is the bound, not a date). A reinstall rotates
+From period 2026-12 a Free key never expires (the stored trial expiry is simply inapplicable);
+the monthly token thresholds lower thinking to Low. A reinstall rotates
 the secret but keeps the device's month; a new device on the same IP is a new allowance and is
 rate-limited separately.
 
@@ -124,7 +167,7 @@ app ── POST /v1/chat/completions ──▶ Worker
                                              6. force stream_options.include_usage = true,
                                                 swap the public model id → tier upstream id,
                                                 replace the credential with the tier secret
-                                      ────▶ DeepSeek Direct (both tiers)
+                                      ────▶ tier upstream (Free/Lite everyday; Pro flagship, or everyday per the routing rules)
         ◀── SSE bytes, usage metered ────────┤  7. tee(): client gets bytes immediately,
             + X-Gestu-Quota-Used/Limit/       │     the other branch is parsed for `usage`
               Period/Renews-At/Unit/Mode      │  8. last chunk carries usage → counter += prompt+completion
@@ -133,13 +176,15 @@ app ── POST /v1/chat/completions ──▶ Worker
 
 ### Reasoning depth
 
-High reasoning is enabled on **both** managed tiers in normal mode (`thinking: {type: "enabled"}`
-plus `reasoning_effort: "high"` when the caller names no depth). The app's explicit choice wins: a
-request carrying `thinking: {type: "disabled"}` is honoured, and the Low/High/Max levels are passed
-through. The one state that forces reasoning off is **reduced mode**, entered at the monthly cost
-soft cap ($10.00, 150% hard stop $15.00): there the Worker sets `thinking: {type: "disabled"}`,
-strips `reasoning_effort` and clamps `max_tokens` to 4,096. That is what protects the margin, and it
-applies to Free and Pro alike.
+**Free and Lite always think at high** in normal mode (`reasoning_effort: "high"`, plus
+`thinking: {type: "enabled"}` on DeepSeek Direct — an enabled client object is kept as sent,
+anything else is replaced with a plain enabled object), even if the client sends "off". **Pro**
+runs the flagship GPT model at **medium** effort (`low` when the client asks for low or off) and
+the everyday DeepSeek model at High. Pro routing: flagship
+until $7.00 of frontier spend (images excluded), >200K-token prompts, `x-gestu-background: 1`, or a
+flagship 429/5xx/no-answer move the request to the everyday model; every Pro response carries
+`X-Gestu-Pro-Route: flagship|everyday`. Free uses **thinking_low** after either monthly thinking threshold. A legacy
+**reduced mode** survives only for pre-valve periods past the old soft cap.
 
 ### State changes without the app
 
@@ -158,6 +203,7 @@ Play ──▶ Pub/Sub topic ──▶ POST /api/rtdn ──▶ decode base64 en
 | Method | Path                    | Auth                                   | Purpose |
 | ------ | ----------------------- | -------------------------------------- | ------- |
 | `GET`  | `/health`               | none                                   | Liveness + configuration self-check (names missing secrets/vars, never values) |
+| `GET`  | `/api/app-version`      | none                                   | Latest and minimum app version; `updateRequired` for the caller's `Gestu/<v>` agent |
 | `POST` | `/api/provision-key`    | none (the Play receipt is the credential) | Verify the purchase, mint or return the virtual key |
 | `POST` | `/api/provision-free-token` | none (device id; IP+device rate-limited) | Mint/rotate the device-bound Free managed key |
 | `POST` | `/api/provision-licence` | none (the signed licence is the credential) | Verify an organisational licence, mint or return the virtual key |
@@ -189,6 +235,7 @@ therefore part of the contract:
 | Upstream rejected the request | `400`, sanitized body | The request itself is wrong; retrying unchanged will not help. The provider's wording is never forwarded |
 | Upstream auth / balance / route / rate limit | `503` `upstream_unavailable`, sanitized body | An operator problem, and transient from the client's perspective. A provider `429` is **not** mapped to our quota `429` |
 | Upstream unreachable / 5xx | `502` `upstream_unreachable` | Non-2xx, so the app treats it as retryable rather than final |
+| App build below `GESTU_APP_MIN_VERSION`, or in `GESTU_APP_RETIRED_VERSIONS` | `426` + `X-Gestu-Min-Version` + `{"error":{"code":"update_required"}}` on every route except `/health` and `/api/app-version` | The app has no branch for `426`, so it shows `error.message` verbatim. That message must never contain "upgrade", "subscription", "quota", "credit" or "exhausted": the app reads those words as "out of credit" and opens the purchase screen instead (`src/app-version.ts`) |
 
 **Error sanitization is a hard contract.** `sanitizedUpstreamFailure()` in `src/proxy.ts` never
 forwards an upstream body or headers. Provider names, hosts (`api.deepseek.com`,
@@ -210,8 +257,8 @@ X-Gestu-Quota-Unit: tokens
 X-Gestu-Quota-Mode: normal
 ```
 
-`Used`/`Limit` are cost-based **PPM (`0..1,000,000`)** on Durable Object-metered keys (100% = $0.50 USD Free hard stop,
-or $10.00 USD Pro soft cap with 150% hard stop), or output-token counts on legacy KV-only fallbacks —
+`Used`/`Limit` are cost-based **PPM (`0..1,000,000`)** on Durable Object-metered keys (100% = the tier's dollar
+valve: $7 Pro or Ultra switch, $4.00 Lite, $150 Business; the legacy pre-2026-12 Free hard stop was $0.50), or output-token counts on legacy KV-only fallbacks —
 because that is the normalized fraction the app renders as its usage meter. The month's token telemetry is carried separately in `X-Gestu-Input-Tokens-*` / `X-Gestu-Output-Tokens-*`. They describe the counter **before** the request
 that carries them, because a streaming response head is written before the last chunk — and the last
 chunk is where usage is reported. The request's own tokens are added to KV as its final chunk goes
@@ -223,7 +270,7 @@ past, so the next response (or the app's own local count) reflects them.
 
 ### 0. Prerequisites
 
-* A Cloudflare account with Workers + KV enabled.
+* A Cloudflare account on **Workers Paid ($5/mo)** (includes 10M requests/mo, 30M CPU ms/mo, KV 10M reads / 1M writes per month, Durable Objects, D1, and Analytics Engine).
 * Node 20+ and this directory's dependencies: `npm install`.
 * A Google Cloud project, a Play Console developer account, and the `gestu_pro_monthly`
   subscription created (step 3).
@@ -297,8 +344,8 @@ In **Play Console → Monetise → Subscriptions → Create subscription**:
 | Field | Value |
 | ----- | ----- |
 | Product ID | `gestu_pro_monthly` |
-| Base plan 1 | `gestu-pro-monthly` — auto-renewing, monthly, `$14.99` |
-| Base plan 2 | `gestu-pro-yearly` — auto-renewing, yearly, `$149.99` |
+| Base plan 1 | `gestu-pro-monthly` — auto-renewing, monthly, `$7.99` |
+| Base plan 2 | `gestu-pro-yearly` — auto-renewing, yearly, `$79.99` |
 
 Prices are list prices; every other currency is Play's conversion, and the app shows the store's own
 localised string — it never hardcodes a price.
@@ -452,6 +499,8 @@ while Google is unreachable — and a leaked Worker cannot mint a licence, only 
 
 A licence's key is metered against `GESTU_BUSINESS_MONTHLY_TOKEN_LIMIT` (10× the Pro split caps)
 rather than the plan's `GESTU_MONTHLY_TOKEN_LIMIT`, because one key is shared by the whole company.
+Its dollar hard stop is **$150.00/mo** (`DEFAULT_BUSINESS_SOFT_CAP_MICRO_USD`), independent of
+the Pro allowance — raising or lowering `GESTU_MONTHLY_CAP_MICRO_USD` never moves it.
 
 **Set up once:**
 
@@ -512,22 +561,28 @@ stop.
 | `GESTU_BASE_PLAN_ID` | `gestu-pro-monthly` | Base plan inside that product |
 | `GESTU_MONTHLY_TOKEN_LIMIT` | `101500000` | Pro combined backstop = 1,500,000 output + 100,000,000 input. **Not** the old 300,000,000 three-tier number |
 | `GESTU_BUSINESS_MONTHLY_TOKEN_LIMIT` | code default `1015000000` | Same ceiling for a key minted from a business licence (10× Pro) |
-| `GESTU_MONTHLY_CAP_MICRO_USD` | `10000000` | Cost-based reduced/hard cap for licence-backed keys ($10.00 soft, $15.00 hard) |
-| `GESTU_PRICE_TABLE` | DeepSeek `deepseek-flash` rates | µUSD/token price schedule; see RUNBOOK §3 |
+| `GESTU_MONTHLY_CAP_MICRO_USD` | `7000000` | Pro provisioning default |
+| `GESTU_PRICE_TABLE` | Azure rates for `DeepSeek-V4.1-Flash-1017` / `gpt-6.2-sol` / `gpt-6.2-sol-Pro` (plus the `deepseek-flash` default) | µUSD/token price schedule; see RUNBOOK §3 |
 | `GESTU_ALLOWED_PACKAGE_NAMES` | allow list | Comma-separated; empty means refuse everything |
-| `UPSTREAM_BASE_URL` | `https://api.deepseek.com/v1` | Pro upstream root; the proxy calls `/chat/completions` |
-| `UPSTREAM_MODEL_ID` | `deepseek-flash` | What the `gestu-pro-flash` alias is rewritten to |
+| `GESTU_APP_MIN_VERSION` | `2.6.9` | Builds whose `User-Agent: Gestu/<v>` is below this get `426`; empty switches the gate off |
+| `GESTU_APP_LATEST_VERSION` | `2.8.4` | Named in the `426` message and `/api/app-version` |
+| `GESTU_APP_RETIRED_VERSIONS` | `2.23.0` | Refused regardless of number; the 2026-11-11 build was numbered 2.23.0 |
+| `GESTU_APP_DOWNLOAD_URL` | `https://gestu.ca/download` | Shown (without the scheme) in the `426` message |
+| `UPSTREAM_BASE_URL` | Azure AI Foundry `/openai/v1` | Pro flagship upstream root; the proxy calls `/chat/completions` |
+| `UPSTREAM_MODEL_ID` | `gpt-6.2-sol-Pro` | Pro flagship model the `gestu-pro-flash` alias is rewritten to (medium effort) |
+| `PRO_OVERFLOW_UPSTREAM_BASE_URL` / `_MODEL_ID` | Azure DeepSeek `DeepSeek-V4.1-Flash-1017` | Pro and Ultra fallback after $7 frontier spend, >200K-token Pro prompts, background work, or flagship 429/5xx/no answer |
+| `PRO_OVERFLOW_THRESHOLD_MICRO_USD` | `7000000` | Monthly Sol or Astra spend before switching to DeepSeek |
 | `UPSTREAM_FALLBACK_BASE_URL` / `_MODEL_ID` | *(empty)* | Optional secondary Pro host; never the default upstream |
 | `DEEPSEEK_BASE_URL` / `DEEPSEEK_CHAT_MODEL` | same as above | Legacy aliases used only when `UPSTREAM_*` is unset |
-| `FREE_UPSTREAM_BASE_URL` | `https://api.deepseek.com/v1` | Free upstream root (same DeepSeek Direct API) |
-| `FREE_UPSTREAM_MODEL_ID` | `deepseek-flash` | What the public Free ids (`gemini-3.5-flash-lite` / `gestu-free-flash`) forward as |
+| `FREE_UPSTREAM_BASE_URL` | Azure AI Foundry `/openai/v1` | Free/Lite everyday upstream root |
+| `FREE_UPSTREAM_MODEL_ID` | `DeepSeek-V4.1-Flash-1017` | What the public Free ids (`gemini-3.5-flash-lite` / `gestu-free-flash`) forward as |
 | `GESTU_EXPOSED_MODELS` | `gestu-pro-flash` | Extra ids advertised by `GET /v1/models` |
 | `GESTU_DEVICE_LIMIT` | `2` | Concurrent devices per Play subscription |
 | `GESTU_PUBLIC_BASE_URL` | `https://api.gestu.ca` | Used to build `proxyBaseUrl` (`…/v1`) |
 | `GESTU_ALLOWED_ORIGINS` | *(empty)* | Browser origins allowed by CORS; empty refuses all |
 | `GOOGLE_OAUTH_TOKEN_URL` | `https://oauth2.googleapis.com/token` | Override only for testing |
 | `GOOGLE_PLAY_API_BASE` | `https://androidpublisher.googleapis.com/androidpublisher/v3` | Override only for testing |
-| `GESTU_FREE_TRIAL_DAYS` | `7` | Per-device Free trial window in days (paired with the `$0.50` per-user cost cap) |
+| `GESTU_FREE_TRIAL_DAYS` | `7` | Legacy per-device Free trial window in days (pre-2026-12 periods only; Free is permanent from 2026-12) |
 | `GESTU_FREE_EMERGENCY_DAILY_CAP_USD` | `500` | High emergency-only daily Free abuse guardrail in USD (`"0"` or `"off"` disables it) |
 | `RTDN_AUDIENCE` | *(empty)* | Required `aud` of the Pub/Sub OIDC token; empty = fail closed |
 | `[[ratelimits]] FREE_RATE_LIMITER` | 100 / 60 s | Free-route per-IP+device minute window (`AccessMeter` DO handles day windows) |
@@ -581,10 +636,9 @@ Secrets (`wrangler secret put`) — never logged, never returned:
   requests that raced. The pre-request `429` gate, the split tier caps and the layered Free limits
   bound the exposure. A per-key Durable Object would remove the race; the licence path already uses
   one.
-* **Cost-cap duplication.** The $10.00 soft cap and the 1,500,000-output cap both target the same
-  bill; the token caps are the customer promise, the cost cap is the operator backstop. If the
-  price table is wrong, the cost cap stops the bleeding but the customer sees `quota_exceeded`
-  earlier than the token meter implies — check `GESTU_PRICE_TABLE` first.
+* **Spend tracking.** Verify `GESTU_PRICE_TABLE` when changing deployments. Licence meters
+  track total cost separately from frontier cost. Concurrent requests can cross $7 before
+  all usage reports arrive. Monitor ongoing DeepSeek costs separately.
 * **Free upstream dialect drift.** Google's OpenAI-compatible endpoint is broader than it is deep;
   a provider-specific parameter can still be rejected with a sanitized `400`. The Worker retries once
   without `stream_options` when that is what was rejected.
@@ -688,7 +742,7 @@ cloudflare/pro-proxy/
 │   ├── proxy.ts          the metered proxy: authorize, tier routing, sanitize, stream through, meter
 │   ├── provision.ts      POST /api/provision-key
 │   ├── free.ts           POST /api/provision-free-token + Free per-IP+device rate limiting
-│   ├── free-global.ts    emergency-only global Free abuse guardrail ($500/day default)
+│   ├── free-global.ts    emergency-only global Free abuse guardrail ($10/day default)
 │   ├── funnel.ts         4 PII-free D1 funnel counters + GET /admin/funnel
 │   ├── api.ts            revoke, status, and POST /api/rtdn
 │   └── maintenance.ts    the scheduled prune

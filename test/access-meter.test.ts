@@ -12,22 +12,19 @@ function fakeAccessMeter(): DurableObjectNamespace {
   const buckets = new Map<string, { bucket: number; count: number }>();
   return {
     idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
+    // Mirrors the real AccessMeter: RPC methods only, no fetch handler. A stub with fetch() hid a
+    // production outage where every Free request failed closed.
     get: (id: DurableObjectId) => ({
-      fetch: async (_url: string, init?: { body?: string }) => {
-        const { windowMs, max, now } = JSON.parse(init?.body ?? "{}") as {
-          windowMs: number;
-          max: number;
-          now: number;
-        };
+      hitDay: async ({ windowMs, max, now }: { windowMs: number; max: number; now: number }) => {
         const bucket = Math.floor(now / windowMs);
         const key = (id as unknown as { name: string }).name;
         const current = buckets.get(key);
         const count = current !== undefined && current.bucket === bucket ? current.count : 0;
         if (count >= max) {
-          return new Response(JSON.stringify({ allowed: false, retryAfterSeconds: 42 }));
+          return { allowed: false, retryAfterSeconds: 42 };
         }
         buckets.set(key, { bucket, count: count + 1 });
-        return new Response(JSON.stringify({ allowed: true, retryAfterSeconds: 42 }));
+        return { allowed: true, retryAfterSeconds: 42 };
       },
     }) as unknown as DurableObjectStub,
   } as unknown as DurableObjectNamespace;

@@ -22,6 +22,7 @@ import { HttpError, jsonResponse } from "./responses";
 export const FUNNEL_METRICS = [
   "trial_started",
   "trial_cap_hit",
+  "lite_activated",
   "pro_activated",
   "day7_active",
 ] as const;
@@ -45,6 +46,7 @@ export interface FunnelDayRow {
   day: string;
   trial_started: number;
   trial_cap_hit: number;
+  lite_activated: number;
   pro_activated: number;
   day7_active: number;
 }
@@ -52,6 +54,7 @@ export interface FunnelDayRow {
 export interface FunnelTotals {
   trial_started: number;
   trial_cap_hit: number;
+  lite_activated: number;
   pro_activated: number;
   day7_active: number;
 }
@@ -142,6 +145,7 @@ export async function queryFunnelStats(
   const totals: FunnelTotals = {
     trial_started: 0,
     trial_cap_hit: 0,
+    lite_activated: 0,
     pro_activated: 0,
     day7_active: 0,
   };
@@ -176,6 +180,7 @@ export async function queryFunnelStats(
         day,
         trial_started: 0,
         trial_cap_hit: 0,
+        lite_activated: 0,
         pro_activated: 0,
         day7_active: 0,
       };
@@ -190,10 +195,10 @@ export async function queryFunnelStats(
 }
 
 export function toFunnelCsv(days: readonly FunnelDayRow[]): string {
-  const lines = ["day,trial_started,trial_cap_hit,pro_activated,day7_active"];
+  const lines = ["day,trial_started,trial_cap_hit,lite_activated,pro_activated,day7_active"];
   for (const row of days) {
     lines.push(
-      `${row.day},${row.trial_started},${row.trial_cap_hit},${row.pro_activated},${row.day7_active}`,
+      `${row.day},${row.trial_started},${row.trial_cap_hit},${row.lite_activated},${row.pro_activated},${row.day7_active}`,
     );
   }
   return `${lines.join("\n")}\n`;

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/base64";
 import type { Env } from "../src/config";
+import { readConfig } from "../src/config";
 import {
   FREE_CHAT_RATE_LIMIT,
   FREE_IP_CHAT_RATE_LIMIT,
@@ -8,10 +9,10 @@ import {
   FREE_PROVISION_RATE_LIMIT,
   FREE_PROVISION_PATH,
 } from "../src/constants";
-import { freeMeterIdForDevice } from "../src/free";
+import { freeMeterIdForDevice, handleProvisionFreeToken } from "../src/free";
 import worker from "../src/index";
-import { recordTierUsage } from "../src/quota";
-import { findKeyByVirtualKey, getKeyRecord } from "../src/store";
+import { periodIdFor, recordTierUsage } from "../src/quota";
+import { ACTIVE_KEYS_KEY, findKeyByVirtualKey, getKeyRecord } from "../src/store";
 import { fakeKv } from "./fake-kv";
 
 /**
@@ -19,7 +20,6 @@ import { fakeKv } from "./fake-kv";
  * `ProCatalog.PROVISION_FREE_PATH` (`/api/provision-free-token`), body `ProFreeTokenRequest`
  * (`{deviceId, packageName, appVersion}`), answer `ProProvisionResponse` fields.
  */
-const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 
 function makeEnv(overrides: Partial<Env> = {}): Env {
   return {
@@ -47,6 +47,11 @@ function freeTokenRequest(deviceId: string, packageName = "app.gestu.assistant",
   });
 }
 
+/** True once the real clock reaches the permanent-Free period (2026-12+), where the legacy
+ *  200,000-output hard cap is replaced by the 500,000 thinking-degrade threshold. */
+const PERMANENT_FREE_NOW = periodIdFor(Date.now()) >= "2026-12";
+const EXPECTED_FREE_QUOTA_LIMIT = PERMANENT_FREE_NOW ? 500_000 : FREE_MONTHLY_OUTPUT_TOKENS;
+
 interface FreeTokenBody {
   ok: boolean;
   virtualKey: string;
@@ -54,6 +59,7 @@ interface FreeTokenBody {
   expiresAt: number;
   plan: string;
   status: string;
+  periodEnd: number;
   quotaPeriod: string;
   quotaUsed: number;
   quotaLimit: number;
@@ -77,7 +83,7 @@ describe("POST /api/provision-free-token", () => {
     expect(body.proxyBaseUrl).toBe("https://api.gestu.ca/v1");
     expect(body.plan).toBe("free");
     expect(body.status).toBe("active");
-    expect(body.quotaLimit).toBe(FREE_MONTHLY_OUTPUT_TOKENS);
+    expect(body.quotaLimit).toBe(EXPECTED_FREE_QUOTA_LIMIT);
     expect(body.quotaUsed).toBe(0);
     expect(body.quotaMode).toBe("normal");
     expect(body.quotaPeriod).toMatch(/^\d{4}-\d{2}$/);
@@ -89,10 +95,11 @@ describe("POST /api/provision-free-token", () => {
     expect(record).not.toBeNull();
     expect(record?.productId).toBe("gestu_free");
     expect(record?.status).toBe("active");
-    // Per-user 7-day trial window is set on first provision.
+    // Per-user 7-day trial window is set on first provision (the stored value is retained in
+    // every period; from 2026-12 it is simply inapplicable, so the answer reports no expiry).
     expect(record?.expiresAt).toBeGreaterThan(Date.now() + 6 * 86_400_000);
     expect(record?.expiresAt).toBeLessThanOrEqual(Date.now() + 7 * 86_400_000 + 5_000);
-    expect(body.expiresAt).toBe(record?.expiresAt);
+    expect(body.expiresAt).toBe(PERMANENT_FREE_NOW ? 0 : record?.expiresAt);
     expect(record?.meterId).toBe(await freeMeterIdForDevice("dev-free-1"));
 
     // No provider key is anywhere in the answer.
@@ -111,7 +118,7 @@ describe("POST /api/provision-free-token", () => {
     const second = (await (await worker.fetch(freeTokenRequest("dev-free-2"), env)).json()) as FreeTokenBody;
     expect(second.ok).toBe(true);
     expect(second.virtualKey).not.toBe(first.virtualKey);
-    expect(second.quotaLimit).toBe(FREE_MONTHLY_OUTPUT_TOKENS);
+    expect(second.quotaLimit).toBe(EXPECTED_FREE_QUOTA_LIMIT);
 
     const secondRecord = await findKeyByVirtualKey(env.PRO_KV, second.virtualKey);
     expect(secondRecord).not.toBeNull();
@@ -126,12 +133,54 @@ describe("POST /api/provision-free-token", () => {
     const env = makeEnv();
     const first = (await (await worker.fetch(freeTokenRequest("dev-free-3"), env)).json()) as FreeTokenBody;
     const meterId = await freeMeterIdForDevice("dev-free-3");
-    await recordTierUsage(env.PRO_KV, meterId, 1_000, 12_345, NOW);
+    await recordTierUsage(env.PRO_KV, meterId, 1_000, 12_345, Date.now());
 
     const second = (await (await worker.fetch(freeTokenRequest("dev-free-3"), env)).json()) as FreeTokenBody;
     expect(second.quotaUsed).toBe(12_345);
-    expect(second.quotaLimit).toBe(FREE_MONTHLY_OUTPUT_TOKENS);
+    expect(second.quotaLimit).toBe(EXPECTED_FREE_QUOTA_LIMIT);
     expect(first.virtualKey).not.toBe(second.virtualKey);
+  });
+
+  it("KV provision post-grace (2027-01+): permanent answer — no trial expiry, thinking thresholds, mode from KV counters", async () => {
+    const env = makeEnv();
+    const NOW_2027 = Date.UTC(2027, 0, 15, 12, 0, 0);
+
+    // A device already over both thinking thresholds in 2027-01: the mint still succeeds, the
+    // answer reports the thresholds and `thinking_low`, and no trial expiry is presented.
+    await recordTierUsage(env.PRO_KV, await freeMeterIdForDevice("dev-free-2027-cap"), 1_500_000, 500_000, NOW_2027);
+    const cappedRes = await handleProvisionFreeToken(
+      freeTokenRequest("dev-free-2027-cap", "app.gestu.assistant", "203.0.113.60"),
+      env,
+      readConfig(env),
+      NOW_2027,
+    );
+    const capped = (await cappedRes.json()) as FreeTokenBody;
+    expect(capped.ok).toBe(true);
+    expect(capped.virtualKey.startsWith("gsk_")).toBe(true);
+    expect(capped.expiresAt).toBe(0);
+    expect(capped.periodEnd).toBe(Date.UTC(2027, 1, 1));
+    expect(capped.quotaPeriod).toBe("2027-01");
+    expect(capped.quotaUsed).toBe(500_000);
+    expect(capped.quotaLimit).toBe(500_000);
+    expect(capped.quotaMode).toBe("thinking_low");
+
+    // The stored record keeps its trial expiry (no migration); enforcement ignores it post-grace.
+    const record = await findKeyByVirtualKey(env.PRO_KV, capped.virtualKey);
+    expect(record?.expiresAt).toBeGreaterThan(NOW_2027);
+    expect(record?.expiresAt).toBeLessThanOrEqual(NOW_2027 + 7 * 86_400_000);
+
+    // Under the thresholds: same permanent shape, normal mode.
+    const calmRes = await handleProvisionFreeToken(
+      freeTokenRequest("dev-free-2027-calm", "app.gestu.assistant", "203.0.113.61"),
+      env,
+      readConfig(env),
+      NOW_2027,
+    );
+    const calm = (await calmRes.json()) as FreeTokenBody;
+    expect(calm.ok).toBe(true);
+    expect(calm.expiresAt).toBe(0);
+    expect(calm.quotaLimit).toBe(500_000);
+    expect(calm.quotaMode).toBe("normal");
   });
 
   it("refuses a malformed body, a missing device id, and a spoofed package name", async () => {
@@ -338,7 +387,7 @@ describe("Free managed inference through the same /v1 surface", () => {
       expect(upstreamBody["messages"]).toBeDefined();
       const payload = (await res.json()) as { model: string };
       expect(payload.model).toBe("gemini-3.5-flash-lite");
-      expect(res.headers.get("X-Gestu-Quota-Limit")).toBe(String(FREE_MONTHLY_OUTPUT_TOKENS));
+      expect(res.headers.get("X-Gestu-Quota-Limit")).toBe(String(EXPECTED_FREE_QUOTA_LIMIT));
 
       // The turn was metered against the device's stable meter id.
       const meterId = await freeMeterIdForDevice("dev-free-chat");
@@ -350,27 +399,56 @@ describe("Free managed inference through the same /v1 surface", () => {
     }
   });
 
-  it("refuses KV exhaustion at the fallback output safety cap", async () => {
+  it("refuses KV exhaustion at the fallback output safety cap (pre-2026-12) but only degrades post-grace", async () => {
     const env = makeEnv();
     const token = (await (await worker.fetch(freeTokenRequest("dev-free-cap"), env)).json()) as FreeTokenBody;
-    await recordTierUsage(env.PRO_KV, await freeMeterIdForDevice("dev-free-cap"), 500, FREE_MONTHLY_OUTPUT_TOKENS, NOW);
-
-    const res = await worker.fetch(
-      new Request("https://api.gestu.ca/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token.virtualKey}`,
-          "content-type": "application/json",
-          "cf-connecting-ip": "203.0.113.41",
-        },
-        body: JSON.stringify({ model: "gemini-3.5-flash-lite", messages: [{ role: "user", content: "hi" }] }),
-      }),
-      env,
+    // Pre-grace the hard cap is the legacy 200,000-output ceiling; post-grace the same recorded
+    // usage sits exactly on the 500,000 thinking threshold, which degrades but never refuses.
+    await recordTierUsage(
+      env.PRO_KV,
+      await freeMeterIdForDevice("dev-free-cap"),
+      PERMANENT_FREE_NOW ? 1_500_000 : 500,
+      PERMANENT_FREE_NOW ? 500_000 : FREE_MONTHLY_OUTPUT_TOKENS,
+      Date.now(),
     );
-    expect(res.status).toBe(429);
-    const body = (await res.json()) as { error: { message: string } };
-    expect(body.error.message).toContain("Gestu Free");
-    expect(body.error.message.toLowerCase()).not.toContain("gemini");
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          id: "chatcmpl-free-cap",
+          model: "gemini-3.5-flash-lite",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    try {
+      const res = await worker.fetch(
+        new Request("https://api.gestu.ca/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token.virtualKey}`,
+            "content-type": "application/json",
+            "cf-connecting-ip": "203.0.113.41",
+          },
+          body: JSON.stringify({ model: "gemini-3.5-flash-lite", messages: [{ role: "user", content: "hi" }] }),
+        }),
+        env,
+      );
+      if (PERMANENT_FREE_NOW) {
+        expect(res.status).toBe(200);
+        expect(res.headers.get("X-Gestu-Quota-Mode")).toBe("thinking_low");
+      } else {
+        expect(res.status).toBe(429);
+        const body = (await res.json()) as { error: { message: string } };
+        expect(body.error.message).toContain("Gestu Free");
+        expect(body.error.message.toLowerCase()).not.toContain("gemini");
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("rate limits a single IP+device to the per-minute Free chat ceiling", async () => {
@@ -535,5 +613,69 @@ describe("removed public routes stay 404 (never a 405 or an empty 200)", () => {
     const res = await worker.fetch(new Request("https://api.gestu.ca/v1/chat/completions", { method: "GET" }), env);
     expect(res.status).toBe(405);
     expect(res.headers.get("allow")).toContain("POST");
+  });
+});
+
+describe("POST /api/provision-free-token KV write efficiency with ACCESS_METER", () => {
+  function fakeAccessMeter(): DurableObjectNamespace {
+    const buckets = new Map<string, { bucket: number; count: number }>();
+    return {
+      idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
+      get: (id: DurableObjectId) =>
+        ({
+          hitDay: async ({ windowMs, max, now }: { windowMs: number; max: number; now: number }) => {
+            const bucket = Math.floor(now / windowMs);
+            const key = (id as unknown as { name: string }).name;
+            const current = buckets.get(key);
+            const count = current !== undefined && current.bucket === bucket ? current.count : 0;
+            if (count >= max) return { allowed: false, retryAfterSeconds: 60 };
+            buckets.set(key, { bucket, count: count + 1 });
+            return { allowed: true, retryAfterSeconds: 60 };
+          },
+        }) as unknown as DurableObjectStub,
+    } as unknown as DurableObjectNamespace;
+  }
+
+  it("uses ACCESS_METER for hourly rate limits (0 rl: KV writes) and batches ACTIVE_KEYS_KEY to <=1 write even on key rotation", async () => {
+    const kv = fakeKv();
+    const putKeys: string[] = [];
+    const origPut = kv.put.bind(kv);
+    vi.spyOn(kv, "put").mockImplementation(async (key, value, opts) => {
+      putKeys.push(key);
+      return origPut(key, value, opts);
+    });
+
+    const env = makeEnv({ PRO_KV: kv, ACCESS_METER: fakeAccessMeter() });
+
+    // Initial mint
+    const firstRes = await worker.fetch(freeTokenRequest("dev-opt-1", "app.gestu.assistant", "203.0.113.99"), env);
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as FreeTokenBody;
+    expect(firstBody.ok).toBe(true);
+
+    expect(putKeys.filter((k) => k.startsWith("rl:"))).toHaveLength(0);
+    expect(putKeys.filter((k) => k === ACTIVE_KEYS_KEY).length).toBeLessThanOrEqual(1);
+
+    // Rotation on the same device: still 0 rl: writes and <=1 ACTIVE_KEYS_KEY write
+    putKeys.length = 0;
+    const secondRes = await worker.fetch(freeTokenRequest("dev-opt-1", "app.gestu.assistant", "203.0.113.99"), env);
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as FreeTokenBody;
+    expect(secondBody.ok).toBe(true);
+    expect(secondBody.virtualKey).not.toBe(firstBody.virtualKey);
+
+    expect(putKeys.filter((k) => k.startsWith("rl:"))).toHaveLength(0);
+    expect(putKeys.filter((k) => k === ACTIVE_KEYS_KEY).length).toBeLessThanOrEqual(1);
+
+    // Old key was tombstoned and removed from active-keys index; new key + meterId are present
+    const firstKeyId = await sha256Hex(firstBody.virtualKey);
+    const secondKeyId = await sha256Hex(secondBody.virtualKey);
+    expect(await findKeyByVirtualKey(kv, firstBody.virtualKey)).toBeNull();
+    expect(await findKeyByVirtualKey(kv, secondBody.virtualKey)).not.toBeNull();
+    const indexRaw = await kv.get(ACTIVE_KEYS_KEY);
+    const index = JSON.parse(indexRaw ?? "{}") as { keyIds: string[] };
+    expect(index.keyIds).not.toContain(firstKeyId);
+    expect(index.keyIds).toContain(secondKeyId);
+    expect(index.keyIds).toContain(await freeMeterIdForDevice("dev-opt-1"));
   });
 });

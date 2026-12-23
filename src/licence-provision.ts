@@ -27,7 +27,7 @@ import { mintVirtualKey, sha256Hex } from "./base64";
 import type { Env, ProxyConfig } from "./config";
 import { readLicencePublicKey } from "./config";
 import { DENIAL, PRODUCT_ID_BUSINESS, QUOTA_UNIT_PPM, STATUS } from "./constants";
-import { DEFAULT_SOFT_CAP_MICRO_USD } from "./cost";
+import { DEFAULT_BUSINESS_SOFT_CAP_MICRO_USD } from "./cost";
 import { isExemptDevice, isExemptIp } from "./exempt";
 import { retireFreeDeviceOnProUpgrade } from "./free";
 import { recordFunnelEventOnce } from "./funnel";
@@ -178,7 +178,7 @@ export async function handleProvisionLicence(
 
   let record: KeyRecord;
   let virtualKey: string;
-  const businessCapMicroUsd = (config.monthlyCapMicroUsd ?? DEFAULT_SOFT_CAP_MICRO_USD) * 10;
+  const businessCapMicroUsd = DEFAULT_BUSINESS_SOFT_CAP_MICRO_USD;
 
   if (existingKey !== null) {
     // This device already holds a key for this licence — a reinstall, or data cleared. Rotate its

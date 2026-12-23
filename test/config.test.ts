@@ -107,6 +107,19 @@ describe("upstream credentials", () => {
     expect(readFreeUpstreamApiKey(dedicated)).toBe("free-only-key");
   });
 
+  it("lets Pro borrow the Free route's key for a shared Azure deployment", () => {
+    const shared = env({
+      UPSTREAM_API_KEY: "deepseek-direct-key",
+      DEEPSEEK_FREE_API_KEY: "azure-key",
+      PRO_UPSTREAM_KEY_SOURCE: "free",
+    });
+    expect(readUpstreamApiKey(shared)).toBe("azure-key");
+    expect(hasProUpstreamKey(shared)).toBe(true);
+    // Without the switch, Pro keeps its own key.
+    const own = env({ UPSTREAM_API_KEY: "deepseek-direct-key", DEEPSEEK_FREE_API_KEY: "azure-key" });
+    expect(readUpstreamApiKey(own)).toBe("deepseek-direct-key");
+  });
+
   it("fails closed when a key is absent", () => {
     expect(hasProUpstreamKey(env())).toBe(false);
     expect(hasFreeUpstreamKey(env())).toBe(false);

@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import worker, { InternalApi, LicenceMeter } from "../src/index";
 import { callLicenceMeter } from "../src/licence-meter";
@@ -15,6 +17,7 @@ import {
   parsePriceTable,
 } from "../src/cost";
 import { handleChatCompletions } from "../src/proxy";
+import { ACTIVE_KEYS_KEY } from "../src/store";
 import { fakeKv } from "./fake-kv";
 
 function createFakeLicenceMeterNamespace(env: Env): DurableObjectNamespace {
@@ -115,6 +118,17 @@ describe("cost.ts — peak/off-peak pricing & ppm math", () => {
     expect(est.completionTokens).toBe(200);
     expect(est.cacheMissTokens).toBe(100);
   });
+
+  it("deploys the rates Azure bills for the managed models", () => {
+    const configPath = resolve(process.cwd(), existsSync(resolve(process.cwd(), "wrangler.toml")) ? "wrangler.toml" : "wrangler.example.toml");
+    const toml = readFileSync(configPath, "utf8");
+    const table = parsePriceTable(/^GESTU_PRICE_TABLE = '(.+)'\s*$/m.exec(toml)?.[1]);
+    const deepseek = { cacheHit: 0.006, cacheMiss: 0.3, output: 1.2 };
+    const sol = { cacheHit: 0.1, cacheMiss: 2.5, output: 10 };
+    expect(table["DeepSeek-V4.1-Flash-1017"]).toEqual({ offPeak: deepseek, peak: deepseek });
+    expect(table["gpt-6.2-sol"]).toEqual({ offPeak: sol, peak: sol });
+    expect(table["gpt-6.2-sol-Pro"]).toEqual({ offPeak: sol, peak: sol });
+  });
 });
 
 describe("LicenceMeter DO & InternalApi RPC", () => {
@@ -214,7 +228,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     expect(key2Record.status).toBe(STATUS.REVOKED);
   });
 
-  it("enforces soft cap (reduced mode: thinking disabled, max_tokens <= 4096) and 150% hard cap (429)", async () => {
+  it("enforces the single-stage $6.50 hard valve (429) with no reduced mode", async () => {
     const kv = fakeKv();
     const env: Env = {
       PRO_KV: kv,
@@ -241,7 +255,8 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
       now: NOW,
     });
 
-    // Record $4.20 of spend (105% of soft cap -> reduced mode)
+    // Record $4.20 of spend: past the legacy $4.00 custom cap but below the $6.50 valve,
+    // so the request still runs in normal mode (no reduced stage anymore).
     await callLicenceMeterDirect(env.LICENCE_METER, "lic_cap", 4_200_000, 10_000_000, NOW);
 
     let capturedUpstreamBody: Record<string, unknown> | null = null;
@@ -282,18 +297,19 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
       const res = await handleChatCompletions(req, env, readConfig(env), NOW);
       expect(res.status).toBe(200);
       expect(res.headers.get("X-Gestu-Quota-Unit")).toBe("ppm");
-      expect(res.headers.get("X-Gestu-Quota-Mode")).toBe("reduced");
+      expect(res.headers.get("X-Gestu-Quota-Mode")).toBe("normal");
       expect(res.headers.get("X-Gestu-Quota-Limit")).toBe("1000000");
-      expect(Number(res.headers.get("X-Gestu-Quota-Used"))).toBe(1_050_000);
+      // $4.20M against the $6.50 single-stage valve = 646,153 ppm (floored).
+      expect(Number(res.headers.get("X-Gestu-Quota-Used"))).toBe(646_153);
 
-      // Verify upstream body lowered reasoning_effort to "low" (keeping thinking enabled) and clamped max_tokens to 4096
+      // Normal mode: thinking stays enabled at max depth and max_tokens is not clamp-reduced.
       expect(capturedUpstreamBody).not.toBeNull();
       expect(capturedUpstreamBody!["thinking"]).toEqual({ type: "enabled" });
-      expect(capturedUpstreamBody!["reasoning_effort"]).toBe("low");
-      expect(capturedUpstreamBody!["max_tokens"]).toBe(4096);
+      expect(capturedUpstreamBody!["reasoning_effort"]).toBe("max");
+      expect(capturedUpstreamBody!["max_tokens"]).toBe(16384);
 
-      // Now push spend to $6.00 (1,500,000 ppm = 150% hard cap) -> must return 429
-      await callLicenceMeterDirect(env.LICENCE_METER, "lic_cap", 1_800_000, 5_000_000, NOW);
+      // Push total spend past the $6.50 single-stage valve -> must return 429.
+      await callLicenceMeterDirect(env.LICENCE_METER, "lic_cap", 3_000_000, 5_000_000, NOW);
       const resHardCap = await handleChatCompletions(
         new Request("https://pro.gestu.ca/v1/chat/completions", {
           method: "POST",
@@ -416,7 +432,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     }
   });
 
-  it("enforces the LOCKED per-tier output and input token caps in LicenceMeter DO for Free and Pro", async () => {
+  it("enforces the legacy per-tier output and input token caps in LicenceMeter DO for Free (pre-2026-12 periods)", async () => {
     const kv = fakeKv();
     const env: Env = {
       PRO_KV: kv,
@@ -428,7 +444,6 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
 
     const cases = [
       { licenceId: "lic_free", plan: "gestu_free", outCap: 200_000, inCap: 15_000_000 },
-      { licenceId: "lic_pro", plan: "gestu_pro_monthly", outCap: 1_500_000, inCap: 100_000_000 },
     ];
 
     for (const c of cases) {
@@ -502,6 +517,136 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
       );
       expect(resIn.status, `${c.plan} input cap`).toBe(429);
     }
+
+    // Pro monthly token usage is uncapped: past the old 1.5M/100M caps the summary stays
+    // unexhausted with 0 (unlimited) token limits; only the $15.00 dollar valve can stop it.
+    const proKey = await sha256Hex(mintVirtualKey());
+    await rpc.upsertDevice({
+      licenceId: "lic_pro_uncapped",
+      deviceId: "dev_1",
+      keyId: proKey,
+      status: "active",
+      plan: "gestu_pro_monthly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 40_000_000,
+      now: NOW,
+    });
+    const proStub = env.LICENCE_METER!.get(env.LICENCE_METER!.idFromName("lic_pro_uncapped")) as unknown as LicenceMeter;
+    await proStub.recordSpend({
+      costMicroUsd: 100,
+      tokens: 300_000_000,
+      inputTokens: 200_000_000,
+      outputTokens: 100_000_000,
+      now: NOW,
+    });
+    const proUsage = await proStub.getUsage(undefined, NOW);
+    expect(proUsage.exhausted).toBe(false);
+    expect(proUsage.monthlyOutputTokenLimit).toBe(0);
+    expect(proUsage.monthlyInputTokenLimit).toBe(0);
+  });
+
+  it("Free thinking degrade (2026-12+): token caps switch mode to thinking_low without exhausting", async () => {
+    const kv = fakeKv();
+    const env: Env = {
+      PRO_KV: kv,
+      GESTU_ALLOWED_PACKAGE_NAMES: "ca.gestu.app",
+      UPSTREAM_API_KEY: "test-upstream-key",
+    };
+    env.LICENCE_METER = createFakeLicenceMeterNamespace(env);
+    const rpc = new InternalApi({} as ExecutionContext, env);
+    const now2027 = Date.UTC(2027, 0, 15, 12, 0, 0);
+
+    const setupFree = async (licenceId: string, now: number) => {
+      const keyId = await sha256Hex(mintVirtualKey());
+      await rpc.upsertDevice({
+        licenceId,
+        deviceId: "dev_1",
+        keyId,
+        status: "active",
+        plan: "gestu_free",
+        periodEnd: now + 30 * 86_400_000,
+        notAfter: now + 30 * 86_400_000,
+        monthlyCapMicroUsd: 0,
+        now,
+      });
+      return env.LICENCE_METER!.get(env.LICENCE_METER!.idFromName(licenceId)) as unknown as LicenceMeter;
+    };
+
+    const stub2027 = await setupFree("lic_free_deg", now2027);
+    const before = await stub2027.getUsage(undefined, now2027);
+    expect(before.mode).toBe("normal");
+    expect(before.exhausted).toBe(false);
+    await stub2027.recordSpend({
+      costMicroUsd: 600_000,
+      tokens: 2_000_000,
+      inputTokens: 1_500_000,
+      outputTokens: 500_000,
+      now: now2027,
+    });
+    const after = await stub2027.getUsage(undefined, now2027);
+    expect(after.mode).toBe("thinking_low");
+    expect(after.exhausted).toBe(false);
+    expect(after.monthlyInputTokenLimit).toBe(1_500_000);
+    expect(after.monthlyOutputTokenLimit).toBe(500_000);
+
+    const authorize = (now: number) =>
+      stub2027.authorizeRequest({ keyId: "test", deviceId: "dev_1", now, acquireLease: false });
+    await stub2027.recordSpend({ costMicroUsd: 399_999, tokens: 1, now: now2027 });
+    expect((await authorize(now2027)).allowed).toBe(true);
+    await stub2027.recordSpend({ costMicroUsd: 1, tokens: 1, now: now2027 });
+    expect(await authorize(now2027)).toMatchObject({
+      allowed: false, httpStatus: 429, reason: "quota_exceeded",
+      usage: { usedMicroUsd: 1_000_000, exhausted: true, mode: "thinking_low" },
+    });
+    expect(await authorize(Date.UTC(2027, 1, 1))).toMatchObject({
+      allowed: true, usage: { usedMicroUsd: 0, mode: "normal" },
+    });
+
+    // Pre-grace contrast: the same spend in 2026-10 still hits the legacy $0.50 hard cap.
+    const stub2026 = await setupFree("lic_free_legacy", NOW);
+    await stub2026.recordSpend({
+      costMicroUsd: 600_000,
+      tokens: 2_000_000,
+      inputTokens: 1_500_000,
+      outputTokens: 500_000,
+      now: NOW,
+    });
+    const legacy = await stub2026.getUsage(undefined, NOW);
+    expect(legacy.mode).toBe("normal");
+    expect(legacy.exhausted).toBe(true);
+
+    // A Free licence still carrying a legacy trial stamp (periodEnd in the past) authorizes
+    // post-grace — degrade, never expiry — but is refused pre-grace.
+    const stampKey = await sha256Hex(mintVirtualKey());
+    // November 2026: still a legacy (pre-permanent-Free) period, so the stamp still ends the grant.
+    const stampEnd = Date.UTC(2026, 10, 1);
+    await rpc.upsertDevice({
+      licenceId: "lic_free_stamp",
+      deviceId: "dev_1",
+      keyId: stampKey,
+      status: "active",
+      plan: "gestu_free",
+      periodEnd: stampEnd,
+      notAfter: stampEnd,
+      monthlyCapMicroUsd: 0,
+      now: NOW,
+    });
+    const stampStub = env.LICENCE_METER!.get(env.LICENCE_METER!.idFromName("lic_free_stamp")) as unknown as LicenceMeter;
+    const preGrace = await stampStub.authorizeRequest({
+      keyId: stampKey,
+      deviceId: "dev_1",
+      now: Date.UTC(2026, 10, 20),
+      acquireLease: false,
+    });
+    expect(preGrace.allowed).toBe(false);
+    const postGrace = await stampStub.authorizeRequest({
+      keyId: stampKey,
+      deviceId: "dev_1",
+      now: Date.UTC(2027, 0, 20),
+      acquireLease: false,
+    });
+    expect(postGrace.allowed).toBe(true);
   });
 
   it("returns 404 for removed public routes /api/apple-asn and /api/webhook/payment", async () => {
@@ -534,7 +679,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
       plan: "gestu_pro_monthly",
       periodEnd: FUTURE,
       notAfter: FUTURE,
-      monthlyCapMicroUsd: 10_000_000,
+      monthlyCapMicroUsd: 6_500_000,
       now: NOW,
     });
     const stub = env.LICENCE_METER.get(env.LICENCE_METER.idFromName("lic_usage")) as unknown as LicenceMeter;
@@ -551,12 +696,13 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     expect(usage.inputTokens).toBe(10_000);
     expect(usage.outputTokens).toBe(2_500);
     expect(usage.tier).toBe("pro");
-    expect(usage.monthlyOutputTokenLimit).toBe(1_500_000);
-    expect(usage.monthlyInputTokenLimit).toBe(100_000_000);
+    // Pro monthly token limits are uncapped (0); the $6.50 dollar valve bounds spend instead.
+    expect(usage.monthlyOutputTokenLimit).toBe(0);
+    expect(usage.monthlyInputTokenLimit).toBe(0);
     // The older fields entitlement-service also reads are untouched.
     expect(usage.tokens).toBe(12_500);
-    // 500 µUSD against the $10.00 soft cap = 50 ppm.
-    expect(usage.usedPpm).toBe(50);
+    // 500 µUSD against the $6.50 single-stage valve = 76 ppm (floored).
+    expect(usage.usedPpm).toBe(76);
     expect(usage.mode).toBe("normal");
   });
 
@@ -722,7 +868,13 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     expect(rel.ok).toBe(true);
   });
 
-  it("enforces the $0.35 USD/month Free hard cap with PPM metering", async () => {
+  it("enforces the $0.35 USD/month Free hard cap with PPM metering (legacy, November 2026)", async () => {
+    // Pin the real clock to November 2026: this case asserts the pre-permanent-Free $0.50 hard
+    // cap. From 2026-12 the same spend no longer hard-stops (chat continues, thinking degrades),
+    // so an unpinned run past December let the blocked request through to the unmocked upstream
+    // and surfaced as a sanitised 503 instead of the expected 429.
+    const novNow = Date.UTC(2026, 10, 15, 12, 0, 0);
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(novNow);
     const kv = fakeKv();
     const env: Env = {
       PRO_KV: kv,
@@ -735,7 +887,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     };
     env.LICENCE_METER = createFakeLicenceMeterNamespace(env);
 
-    // 1. Provision a Free key through the live DO path -> $0.50 (500_000 µUSD) hard & soft cap, PPM quota.
+    // 1. Provision a Free key through the live DO path -> $1 (1_000_000 µUSD) hard & soft cap, PPM quota.
     const provRes = await worker.fetch(
       new Request("https://api.gestu.ca/api/provision-free-token", {
         method: "POST",
@@ -763,7 +915,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     const keyHash = await sha256Hex(provBody.virtualKey);
     const recordRaw = await kv.get(`key:${keyHash}`);
     const record = JSON.parse(recordRaw ?? "{}") as { licenceId?: string; monthlyCapMicroUsd?: number };
-    expect(record.monthlyCapMicroUsd).toBe(500_000);
+    expect(record.monthlyCapMicroUsd).toBe(1_000_000);
     const meterId = record.licenceId ?? "";
     expect(meterId).not.toBe("");
     const stub = env.LICENCE_METER!.get(env.LICENCE_METER!.idFromName(meterId)) as unknown as LicenceMeter;
@@ -884,6 +1036,7 @@ describe("LicenceMeter DO & InternalApi RPC", () => {
     expect(legacyUsage.hardCapMicroUsd).toBe(500_000);
     expect(legacyUsage.usedPpm).toBe(800_000);
     expect(legacyUsage.exhausted).toBe(false);
+    dateNowSpy.mockRestore();
   });
 });
 
@@ -958,7 +1111,7 @@ describe("Free/Pro abuse guards in the LicenceMeter", () => {
     expect((await meter.authorizeRequest({ keyId: "k", now: NOW })).allowed).toBe(false);
   });
 
-  it("does NOT trip at $25/day for normal trial traffic, and only pauses at the high emergency abuse guardrail ($500/day)", async () => {
+  it("pauses Free traffic at $10 per UTC day", async () => {
     const env = meterEnv();
     const prov = await worker.fetch(
       new Request("https://api.gestu.ca/api/provision-free-token", {
@@ -973,8 +1126,7 @@ describe("Free/Pro abuse guards in the LicenceMeter", () => {
     const global = env.LICENCE_METER!.get(env.LICENCE_METER!.idFromName("global:free-spend")) as unknown as LicenceMeter;
     const today = new Date().toISOString().slice(0, 10);
 
-    // $150/day (300 testers * $0.50) must NOT lock out legitimate signups.
-    await global.addGlobalSpend(today, 150_000_000);
+    await global.addGlobalSpend(today, 9_900_000);
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(
@@ -1001,8 +1153,8 @@ describe("Free/Pro abuse guards in the LicenceMeter", () => {
       globalThis.fetch = originalFetch;
     }
 
-    // Crossing the $500/day emergency abuse guardrail trips 503 free_capacity_reached.
-    await global.addGlobalSpend(today, 350_000_000);
+    // Crossing the $10/day emergency abuse guardrail trips 503 free_capacity_reached.
+    await global.addGlobalSpend(today, 100_000);
     const res = await worker.fetch(
       new Request("https://api.gestu.ca/v1/chat/completions", {
         method: "POST",
@@ -1043,5 +1195,141 @@ describe("Free/Pro abuse guards in the LicenceMeter", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("InternalApi KV write efficiency", () => {
+  const NOW = Date.UTC(2026, 9, 15, 14, 0, 0);
+  const FUTURE = NOW + 30 * 86_400_000;
+
+  it("setLicenceState performs 0 KV writes when status and expiry are unchanged across keys", async () => {
+    const kv = fakeKv();
+    const env: Env = {
+      PRO_KV: kv,
+      GESTU_ALLOWED_PACKAGE_NAMES: "ca.gestu.app",
+      UPSTREAM_API_KEY: "test-upstream-key",
+    };
+    env.LICENCE_METER = createFakeLicenceMeterNamespace(env);
+    const rpc = new InternalApi({} as ExecutionContext, env);
+
+    const key1 = await sha256Hex(mintVirtualKey());
+    const key2 = await sha256Hex(mintVirtualKey());
+
+    await rpc.upsertDevice({
+      licenceId: "lic_noop",
+      deviceId: "dev_1",
+      keyId: key1,
+      status: "active",
+      plan: "pro_yearly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW,
+    });
+    await rpc.upsertDevice({
+      licenceId: "lic_noop",
+      deviceId: "dev_2",
+      keyId: key2,
+      status: "active",
+      plan: "pro_yearly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW + 1_000,
+    });
+
+    const putSpy = vi.spyOn(kv, "put");
+    const res = await rpc.setLicenceState({
+      licenceId: "lic_noop",
+      status: "active",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      plan: "pro_yearly",
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW + 60_000,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.updatedKeyIds).toHaveLength(2);
+    expect(putSpy).not.toHaveBeenCalled();
+
+    // When expiry actually changes, both key records are updated
+    await rpc.setLicenceState({
+      licenceId: "lic_noop",
+      status: "active",
+      periodEnd: FUTURE + 86_400_000,
+      notAfter: FUTURE + 86_400_000,
+      plan: "pro_yearly",
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW + 120_000,
+    });
+    expect(putSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("upsertDevice writes ACTIVE_KEYS_KEY at most once even when replacing an old key", async () => {
+    const kv = fakeKv();
+    const env: Env = {
+      PRO_KV: kv,
+      GESTU_ALLOWED_PACKAGE_NAMES: "ca.gestu.app",
+      UPSTREAM_API_KEY: "test-upstream-key",
+    };
+    env.LICENCE_METER = createFakeLicenceMeterNamespace(env);
+    const rpc = new InternalApi({} as ExecutionContext, env);
+
+    const key1 = await sha256Hex(mintVirtualKey());
+    const key2 = await sha256Hex(mintVirtualKey());
+
+    await rpc.upsertDevice({
+      licenceId: "lic_rot",
+      deviceId: "dev_1",
+      keyId: key1,
+      status: "active",
+      plan: "pro_yearly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW,
+    });
+
+    const putKeys: string[] = [];
+    const origPut = kv.put.bind(kv);
+    vi.spyOn(kv, "put").mockImplementation(async (key, value, opts) => {
+      putKeys.push(key);
+      return origPut(key, value, opts);
+    });
+
+    const res = await rpc.upsertDevice({
+      licenceId: "lic_rot",
+      deviceId: "dev_1",
+      keyId: key2,
+      status: "active",
+      plan: "pro_yearly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW + 5_000,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.replacedKeyId).toBe(key1);
+
+    expect(putKeys.filter((k) => k === ACTIVE_KEYS_KEY)).toHaveLength(1);
+    const index = JSON.parse((await kv.get(ACTIVE_KEYS_KEY)) ?? "{}") as { keyIds: string[] };
+    expect(index.keyIds).toContain(key2);
+    expect(index.keyIds).not.toContain(key1);
+
+    // Re-upserting the exact same keyId skips writing licence:keys:* since the tracked list is unchanged
+    putKeys.length = 0;
+    await rpc.upsertDevice({
+      licenceId: "lic_rot",
+      deviceId: "dev_1",
+      keyId: key2,
+      status: "active",
+      plan: "pro_yearly",
+      periodEnd: FUTURE,
+      notAfter: FUTURE,
+      monthlyCapMicroUsd: 10_000_000,
+      now: NOW + 10_000,
+    });
+    expect(putKeys.filter((k) => k === ACTIVE_KEYS_KEY)).toHaveLength(0);
+    expect(putKeys.filter((k) => k.startsWith("licence:keys:"))).toHaveLength(0);
   });
 });

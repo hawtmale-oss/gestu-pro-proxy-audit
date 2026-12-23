@@ -12,17 +12,21 @@
  *    are rate-limited separately from ordinary chat.
  */
 
-import { PLAN_FREE, type PlanTier } from "./constants";
+import { PLAN_FREE, PLAN_LITE, type PlanTier } from "./constants";
 
 /** Tool calls one turn may make on Gestu Free. */
 export const FREE_TOOL_CALLS_PER_TURN = 6;
+/** Tool calls one turn may make on Gestu Lite ($4.99/mo). */
+export const LITE_TOOL_CALLS_PER_TURN = 20;
 /** Tool calls one turn may make on Gestu Pro. */
 export const PRO_TOOL_CALLS_PER_TURN = 60;
 /** Tool-continuation requests one Free device may make per minute. */
 export const FREE_TOOL_CALLS_PER_MINUTE = 45;
 
 export function toolCallsPerTurnFor(tier: PlanTier): number {
-  return tier === PLAN_FREE ? FREE_TOOL_CALLS_PER_TURN : PRO_TOOL_CALLS_PER_TURN;
+  if (tier === PLAN_FREE) return FREE_TOOL_CALLS_PER_TURN;
+  if (tier === PLAN_LITE) return LITE_TOOL_CALLS_PER_TURN;
+  return PRO_TOOL_CALLS_PER_TURN;
 }
 
 type Message = { role?: unknown; tool_calls?: unknown };

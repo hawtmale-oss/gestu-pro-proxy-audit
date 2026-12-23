@@ -67,6 +67,9 @@ interface StatusBody {
   status: string;
   usedTokens: number;
   limitTokens: number;
+  quotaMode?: string;
+  inputTokensLimit?: number;
+  outputTokensLimit?: number;
 }
 
 describe("POST /api/subscription-status plan mapping", () => {
@@ -87,6 +90,43 @@ describe("POST /api/subscription-status plan mapping", () => {
     expect(body.limitTokens).toBe(FREE_MONTHLY_OUTPUT_TOKENS);
     // The Free meter is the device's output count, read from its stable meter id.
     expect(body.usedTokens).toBe(1_234);
+  });
+
+  it("reports a KV Free key post-grace (2027-01+) as active permanent Free in thinking_low, ignoring its stored trial expiry", async () => {
+    const env = makeEnv();
+    const NOW_2027 = Date.UTC(2027, 0, 15, 12, 0, 0);
+    const { vKey, meterId } = await seedRecord(env, {
+      productId: PRODUCT_ID_FREE,
+      status: STATUS.ACTIVE,
+      // Stored 7-day trial expiry (started 2026-11-15) — inapplicable from 2027-01.
+      expiresAt: Date.UTC(2026, 10, 22),
+    });
+    await recordTierUsage(env.PRO_KV, meterId, 1_500_000, 500_000, NOW_2027);
+
+    const res = await handleSubscriptionStatus(statusRequest(vKey), env, readConfig(env), NOW_2027);
+    const body = (await res.json()) as StatusBody;
+    expect(body.ok).toBe(true);
+    expect(body.plan).toBe("free");
+    expect(body.status).toBe("active");
+    expect(body.quotaMode).toBe("thinking_low");
+    expect(body.limitTokens).toBe(500_000);
+    expect(body.inputTokensLimit).toBe(1_500_000);
+    expect(body.outputTokensLimit).toBe(500_000);
+    expect(body.usedTokens).toBe(500_000);
+  });
+
+  it("still reports a KV Free key as expired before 2027-01 when its trial window has ended", async () => {
+    const env = makeEnv();
+    const { vKey } = await seedRecord(env, {
+      productId: PRODUCT_ID_FREE,
+      status: STATUS.ACTIVE,
+      expiresAt: NOW - 1_000,
+    });
+    const res = await handleSubscriptionStatus(statusRequest(vKey), env, readConfig(env), NOW);
+    const body = (await res.json()) as StatusBody;
+    expect(body.status).toBe("expired");
+    expect(body.quotaMode).toBe("normal");
+    expect(body.limitTokens).toBe(FREE_MONTHLY_OUTPUT_TOKENS);
   });
 
   it("reports a live Pro key as Pro with the 1,500,000-output allowance", async () => {

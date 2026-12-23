@@ -91,6 +91,15 @@ describe("licence provisioning", () => {
     expect(record?.expiresAt).toBe(YEAR);
   });
 
+  it("keeps the business spend cap at $150 whatever the Pro valve is set to", async () => {
+    const env = makeEnv({ GESTU_MONTHLY_CAP_MICRO_USD: "5000000" });
+    const first = await redeem(env, licence());
+    const reinstalled = await redeem(env, licence());
+
+    expect((await findKeyByVirtualKey(env.PRO_KV, reinstalled.body.virtualKey))?.monthlyCapMicroUsd).toBe(150_000_000);
+    expect(first.body.ok).toBe(true);
+  });
+
   it("gives a reinstalling device the same subscription, on a fresh secret", async () => {
     const env = makeEnv();
     const token = licence();

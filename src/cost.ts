@@ -16,23 +16,42 @@ import { normalizeTokenCount } from "./quota";
 
 export const PPM_LIMIT = 1_000_000;
 /**
- * Default monthly soft cap in micro-USD for licence-backed keys (consumer Pro tier).
+ * Monthly dollar valves in micro-USD for licence-backed keys (single-stage hard stops).
  *
- * $10.00 sits comfortably below the $14.99/mo list price: the locked Pro token allowances
- * (1,500,000 output + 100,000,000 input) can consume more than the subscription price at list
- * rates, so reduced mode starts at $10.00 and the 150% hard cap ($15.00) bounds the worst case.
- * Deployment override: `GESTU_MONTHLY_CAP_MICRO_USD` (wrangler.toml sets the same number).
+ * Model (locked with the v2.8.8+ plan model): Free is a permanent plan whose managed
+ * thinking drops to Low at the token thresholds below ($1 monthly cap; the global
+ * emergency daily cap still applies). Lite stops at $4. Pro and Ultra with a configured
+ * overflow deployment continue on DeepSeek after $7 of monthly frontier spend.
  */
-export const DEFAULT_FREE_MONTHLY_CAP_MICRO_USD = 500_000; // US$0.50 per-user Free trial cap
-export const DEFAULT_SOFT_CAP_MICRO_USD = 10_000_000; // US$10.00 / month
-export const DEFAULT_BUSINESS_SOFT_CAP_MICRO_USD = 160_000_000; // US$160.00 / month
-export const DEFAULT_HARD_CAP_MULTIPLIER = 1.5; // 150% of soft cap -> $15.00/mo
+export const DEFAULT_FREE_MONTHLY_CAP_MICRO_USD = 1_000_000; // $1 per Free meter per UTC month
+export const DEFAULT_LITE_SOFT_CAP_MICRO_USD = 4_000_000; // US$4.00 single-stage hard valve (below Play's $4.24 net)
+export const DEFAULT_LITE_HARD_CAP_MICRO_USD = 4_000_000; // same single valve as the soft cap now
+export const DEFAULT_PRO_OVERFLOW_THRESHOLD_MICRO_USD = 5_000_000; // US$5.00 of chat on Pro flagship (6.2 Sol), then Muse Ember (Max)
+export const DEFAULT_ULTRA_MID_OVERFLOW_THRESHOLD_MICRO_USD = 8_000_000; // US$8.00 of chat on Ultra flagship (6.3 Astra), then 6.2 Sol (High)
+export const DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD = 11_000_000; // US$11.00 total Ultra frontier spend, then Muse Ember (Max)
+export const DEFAULT_SOFT_CAP_MICRO_USD = 6_500_000; // US$6.50 single-stage hard valve for Pro (below Play's $6.79 net on $7.99)
+export const DEFAULT_BUSINESS_SOFT_CAP_MICRO_USD = 150_000_000; // US$150.00 / month, independent of the Pro valve
+export const DEFAULT_HARD_CAP_MULTIPLIER = 1.5; // legacy: retained for stored-row compatibility, no longer applied to Lite/Pro
+
+/** Monthly input-token threshold at which Free managed thinking drops to Low (from the effective period). */
+export const FREE_THINKING_INPUT_CAP_TOKENS = 1_500_000;
+/** Monthly output-token threshold at which Free managed thinking drops to Low (from the effective period). */
+export const FREE_THINKING_OUTPUT_CAP_TOKENS = 500_000;
+/**
+ * First period (`yyyy-MM`) under the permanent, thinking-degrade Free model. Earlier periods keep
+ * the legacy behaviour (7-day window, US$0.50 hard cap). Brought forward from 2027-01 because the
+ * site, Terms and Play listing already promise a permanent Free plan.
+ */
+export const FREE_THINKING_DEGRADE_EFFECTIVE_PERIOD = "2026-12";
 
 export interface RateCard {
   /** USD per 1M cache-hit input tokens (= µUSD per token). */
   cacheHit: number;
   /** USD per 1M cache-miss input tokens (= µUSD per token). */
   cacheMiss: number;
+  /** Optional per-lifetime Azure cache writes, billed instead of ordinary input. */
+  cacheWrite?: number;
+  cacheWrite12h?: number;
   /** USD per 1M completion/output tokens (= µUSD per token). */
   output: number;
 }
@@ -40,6 +59,7 @@ export interface RateCard {
 export interface ModelPriceSchedule {
   offPeak: RateCard;
   peak: RateCard;
+  longContext?: { above: number; rates: RateCard };
 }
 
 export type PriceTable = Record<string, ModelPriceSchedule>;
@@ -49,6 +69,9 @@ export interface DetailedUsage {
   completionTokens: number;
   cacheHitTokens: number;
   cacheMissTokens: number;
+  /** Subsets of misses. The total includes 12-hour writes. */
+  cacheWriteTokens?: number;
+  cacheWrite12hTokens?: number;
 }
 
 export const DEFAULT_MODEL_SCHEDULE: ModelPriceSchedule = {
@@ -67,6 +90,7 @@ export const DEFAULT_MODEL_SCHEDULE: ModelPriceSchedule = {
 export const DEFAULT_PRICE_TABLE: PriceTable = {
   default: DEFAULT_MODEL_SCHEDULE,
   "deepseek-flash": DEFAULT_MODEL_SCHEDULE,
+  "gestu-lite-flash": DEFAULT_MODEL_SCHEDULE,
   "gestu-pro-flash": DEFAULT_MODEL_SCHEDULE,
 };
 
@@ -88,7 +112,11 @@ function parseRateCard(raw: unknown, fallback: RateCard): RateCard {
   const cacheHit = Number(obj["cacheHit"] ?? obj["cache_hit"] ?? fallback.cacheHit);
   const cacheMiss = Number(obj["cacheMiss"] ?? obj["cache_miss"] ?? fallback.cacheMiss);
   const output = Number(obj["output"] ?? fallback.output);
+  const cacheWrite = Number(obj["cacheWrite"]);
+  const cacheWrite12h = Number(obj["cacheWrite12h"]);
   return {
+    ...(Number.isFinite(cacheWrite) && cacheWrite >= 0 ? { cacheWrite } : {}),
+    ...(Number.isFinite(cacheWrite12h) && cacheWrite12h >= 0 ? { cacheWrite12h } : {}),
     cacheHit: Number.isFinite(cacheHit) && cacheHit >= 0 ? cacheHit : fallback.cacheHit,
     cacheMiss: Number.isFinite(cacheMiss) && cacheMiss >= 0 ? cacheMiss : fallback.cacheMiss,
     output: Number.isFinite(output) && output >= 0 ? output : fallback.output,
@@ -105,6 +133,10 @@ function parseSchedule(raw: unknown, fallback: ModelPriceSchedule): ModelPriceSc
   }
   // Flat rate card (same rates for peak and off-peak, e.g. managed cloud MaaS)
   const flat = parseRateCard(obj, fallback.offPeak);
+  const above = Number(obj["longContextAbove"]);
+  if (Number.isSafeInteger(above) && above > 0 && obj["longContext"]) {
+    return { offPeak: flat, peak: flat, longContext: { above, rates: parseRateCard(obj["longContext"], flat) } };
+  }
   return { offPeak: flat, peak: flat };
 }
 
@@ -129,6 +161,7 @@ export function parsePriceTable(rawJson: string | undefined): PriceTable {
       return {
         default: schedule,
         "deepseek-flash": schedule,
+        "gestu-lite-flash": schedule,
         "gestu-pro-flash": schedule,
       };
     }
@@ -180,7 +213,14 @@ export function extractDetailedUsage(rawUsage: unknown): DetailedUsage {
   const cacheMissTokens =
     explicitMiss !== null ? explicitMiss : Math.max(0, promptTokens - cacheHitTokens);
 
+  const lifetime = details?.["cache_write_tokens_details"] as Record<string, unknown> | undefined;
+  const twelveHours = normalizeTokenCount(lifetime?.["ttl_12h_tokens"]);
+  const writes = Math.min(cacheMissTokens, Math.max(
+    normalizeTokenCount(details?.["cache_write_tokens"]),
+    twelveHours + normalizeTokenCount(lifetime?.["ttl_30m_tokens"]),
+  ));
   return {
+    ...(writes ? { cacheWriteTokens: writes, cacheWrite12hTokens: Math.min(writes, twelveHours) } : {}),
     promptTokens: cacheHitTokens + cacheMissTokens,
     completionTokens,
     cacheHitTokens,
@@ -213,10 +253,17 @@ export function calculateCostMicroUsd(input: {
     priceTable["default"] ||
     DEFAULT_MODEL_SCHEDULE;
 
-  const rates = isPeakHourUtc(now) ? schedule.peak : schedule.offPeak;
+  // The long-context rate applies to the entire request, including cached input and output.
+  const rates = schedule.longContext && usage.promptTokens > schedule.longContext.above
+    ? schedule.longContext.rates
+    : isPeakHourUtc(now) ? schedule.peak : schedule.offPeak;
+  const writes = rates.cacheWrite === undefined ? 0 : Math.min(usage.cacheMissTokens, usage.cacheWriteTokens ?? 0);
+  const twelveHours = Math.min(writes, usage.cacheWrite12hTokens ?? 0);
   const microUsdFloat =
     usage.cacheHitTokens * rates.cacheHit +
-    usage.cacheMissTokens * rates.cacheMiss +
+    (usage.cacheMissTokens - writes) * rates.cacheMiss +
+    (writes - twelveHours) * (rates.cacheWrite ?? rates.cacheMiss) +
+    twelveHours * (rates.cacheWrite12h ?? rates.cacheWrite ?? rates.cacheMiss) +
     usage.completionTokens * rates.output;
 
   if (microUsdFloat <= 0) return 0;

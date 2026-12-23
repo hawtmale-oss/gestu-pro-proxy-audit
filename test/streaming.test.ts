@@ -3,6 +3,7 @@ import {
   createModelAliasRewriter,
   createUsageCollector,
   dataLineValue,
+  ensureToolCallReasoningInJsonBody,
   GENERIC_SSE_ERROR_FRAME,
   rewriteModelInJsonBody,
   sanitizedSseErrorPayload,
@@ -253,5 +254,78 @@ describe("sanitizedSseErrorPayload", () => {
     expect(text).toContain('"model":"gestu-pro-flash"');
     expect(text).toContain("upstream_error");
     expect(text.toLowerCase()).not.toContain("deepseek");
+  });
+
+  it("injects fallback reasoning_content before streamed tool_calls when enabled and upstream omitted reasoning", async () => {
+    const rewriter = createModelAliasRewriter("muse-ember-1.1", "gestu-pro-flash", {
+      ensureToolCallReasoning: true,
+    });
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encode(
+            'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"muse-ember-1.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"check_email","arguments":"{}"}}]},"finish_reason":null}]}\n\n' +
+              'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"muse-ember-1.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]},"finish_reason":"tool_calls"}]}\n\n' +
+              "data: [DONE]\n\n",
+          ),
+        );
+        controller.close();
+      },
+    });
+    const text = await new Response(input.pipeThrough(rewriter)).text();
+    const reasoningIdx = text.indexOf('"reasoning_content":"Using tools."');
+    const toolIdx = text.indexOf('"tool_calls"');
+    expect(reasoningIdx).toBeGreaterThan(-1);
+    expect(reasoningIdx).toBeLessThan(toolIdx);
+    expect(text.split('"reasoning_content":"Using tools."').length - 1).toBe(1);
+    expect(text).toContain('"model":"gestu-pro-flash"');
+    expect(text).not.toContain("muse-ember-1.1");
+  });
+
+  it("does not inject fallback reasoning_content when streamed reasoning was already sent", async () => {
+    const rewriter = createModelAliasRewriter("muse-ember-1.1", "gestu-pro-flash", {
+      ensureToolCallReasoning: true,
+    });
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encode(
+            'data: {"id":"cmpl-1","model":"muse-ember-1.1","choices":[{"index":0,"delta":{"reasoning_content":"Checking inbox."}}]}\n\n' +
+              'data: {"id":"cmpl-1","model":"muse-ember-1.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"check_email","arguments":"{}"}}]}}]}\n\n' +
+              "data: [DONE]\n\n",
+          ),
+        );
+        controller.close();
+      },
+    });
+    const text = await new Response(input.pipeThrough(rewriter)).text();
+    expect(text).toContain('"reasoning_content":"Checking inbox."');
+    expect(text).not.toContain("Using tools.");
+  });
+});
+
+describe("ensureToolCallReasoningInJsonBody", () => {
+  it("adds fallback reasoning_content when tool_calls are present without reasoning", () => {
+    const body = JSON.stringify({
+      id: "1",
+      model: "gestu-pro-flash",
+      choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: [{ id: "c1" }] } }],
+    });
+    const out = JSON.parse(ensureToolCallReasoningInJsonBody(body)) as {
+      choices: Array<{ message: { reasoning_content?: string } }>;
+    };
+    expect(out.choices[0]?.message.reasoning_content).toBe("Using tools.");
+  });
+
+  it("preserves existing reasoning_content and leaves non-tool bodies untouched", () => {
+    const withReasoning = JSON.stringify({
+      choices: [{ index: 0, message: { role: "assistant", reasoning_content: "Thinking.", tool_calls: [{ id: "c1" }] } }],
+    });
+    expect(ensureToolCallReasoningInJsonBody(withReasoning)).toBe(withReasoning);
+
+    const textOnly = JSON.stringify({
+      choices: [{ index: 0, message: { role: "assistant", content: "Hello" } }],
+    });
+    expect(ensureToolCallReasoningInJsonBody(textOnly)).toBe(textOnly);
   });
 });

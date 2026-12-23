@@ -126,6 +126,7 @@ describe("PII-free server-side funnel metrics (D1)", () => {
     expect(stats.totals).toEqual({
       trial_started: 0,
       trial_cap_hit: 0,
+      lite_activated: 0,
       pro_activated: 0,
       day7_active: 0,
     });
@@ -331,6 +332,7 @@ describe("PII-free server-side funnel metrics (D1)", () => {
     expect(stats.totals).toEqual({
       trial_started: 1,
       trial_cap_hit: 2,
+      lite_activated: 0,
       pro_activated: 0,
       day7_active: 1,
     });
@@ -409,6 +411,7 @@ describe("PII-free server-side funnel metrics (D1)", () => {
     expect(jsonBody.totals).toEqual({
       trial_started: 2,
       trial_cap_hit: 1,
+      lite_activated: 1,
       pro_activated: 1,
       day7_active: 1,
     });
@@ -427,9 +430,9 @@ describe("PII-free server-side funnel metrics (D1)", () => {
     expect(csvRes.status).toBe(200);
     const csvText = await csvRes.text();
     expect(csvText).toBe(
-      "day,trial_started,trial_cap_hit,pro_activated,day7_active\n" +
-        "2026-11-01,1,1,1,1\n" +
-        "2026-11-07,1,0,0,0\n",
+      "day,trial_started,trial_cap_hit,lite_activated,pro_activated,day7_active\n" +
+        "2026-11-01,1,1,1,1,1\n" +
+        "2026-11-07,1,0,0,0,0\n",
     );
 
     // Missing FUNNEL_DB -> 503

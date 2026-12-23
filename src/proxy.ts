@@ -7,7 +7,9 @@
  *
  *  * **Free** keys (`productId = gestu_free`) forward to the Free managed route
  *    (`FREE_UPSTREAM_BASE_URL`, the same DeepSeek Direct API, default `https://api.deepseek.com/v1`)
- *    and are bounded by the per-device 200,000-output-token month plus IP+device rate limits;
+ *    and are bounded by the per-device monthly allowance (the legacy 200,000-output-token hard
+ *    cap in periods before 2027-01; from 2027-01 Free is permanent and the token thresholds only
+ *    lower thinking to Low) plus IP+device rate limits;
  *  * **Pro** keys forward to the Pro managed route (`UPSTREAM_BASE_URL`, the same DeepSeek Direct
  *    API, default `https://api.deepseek.com/v1` / `deepseek-flash`) within 1,500,000 output /
  *    100,000,000 input tokens per month and strictly below 200,000 input tokens per request.
@@ -31,15 +33,24 @@
  */
 
 import {
+  DEFAULT_IMAGE_COST_MICRO_USD,
   DEFAULT_IMAGE_GEN_BASE_URL,
   DENIAL,
   FREE_MANAGED_MODEL_ALIAS,
   FREE_CHAT_RATE_WINDOW_MS,
   FREE_MANAGED_MODEL_ID,
+  HEADER_QUOTA_MODE,
   LEGACY_FREE_MANAGED_MODEL_ID,
+  LITE_MANAGED_MODEL_ALIAS,
   MANAGED_MODEL_ALIAS,
+  MAX_IMAGE_PROMPT_LENGTH,
+  MAX_IMAGE_REQUEST_BODY_BYTES,
   MAX_REQUEST_BODY_BYTES,
   PLAN_FREE,
+  PLAN_LITE,
+  PLAN_PRO,
+  PLAN_ULTRA,
+  ULTRA_MANAGED_MODEL_ALIAS,
   PRODUCT_ID_BUSINESS,
   PRO_IMAGE_RATE_LIMIT_PER_MINUTE,
   PRO_MONTHLY_IMAGE_LIMIT,
@@ -51,17 +62,26 @@ import {
 import type { PlanTier } from "./constants";
 import type { Env, ProxyConfig } from "./config";
 import {
+  chatCompletionsToResponsesRequest,
+  createResponsesToChatCompletionsStream,
+  requiresResponsesApi,
+  responsesJsonToChatCompletion,
+} from "./responses-adapter";
+import {
   hasFreeUpstreamKey,
   hasImageGenKey,
   hasProUpstreamKey,
   readFreeUpstreamApiKey,
   readImageGenApiKey,
+  readProImageRateLimiter,
+  readProOverflowApiKey,
   readUpstreamApiKey,
   readUpstreamFallbackApiKey,
 } from "./config";
 import {
   calculateCostMicroUsd,
   DEFAULT_PRICE_TABLE,
+  DEFAULT_FREE_MONTHLY_CAP_MICRO_USD,
   estimateFallbackUsage,
 } from "./cost";
 import type { DetailedUsage } from "./cost";
@@ -74,15 +94,15 @@ import {
 } from "./free";
 import { isBlockedRequest } from "./blocked";
 import { isExemptRequest, matchesOperatorKey } from "./exempt";
-import type { AuthorizeMeterOutcome, QuotaMode } from "./licence-meter";
+import type { AuthorizeMeterOutcome, LicenceUsageSummary, QuotaMode } from "./licence-meter";
 import { callLicenceMeter, hasLiveLicenceMeter } from "./licence-meter";
 import {
   checkTierTokenCaps,
-  isGrantActive,
+  effectiveTierCapsFor,
+  isGrantActiveForTier,
   maxInputTokensFor,
   maxRequestTokensFor,
   monthlyInputTokenLimitFor,
-  monthlyOutputTokenLimitFor,
   periodIdFor,
   readTierUsage,
   recordTierUsage,
@@ -100,6 +120,7 @@ import {
 import {
   createModelAliasRewriter,
   detailedUsageFromJsonBody,
+  ensureToolCallReasoningInJsonBody,
   rewriteModelInJsonBody,
   SseInspector,
 } from "./streaming";
@@ -133,10 +154,142 @@ interface UpstreamTarget {
   modelId: string;
   apiKey: string;
   streamOptionsSupported: boolean;
+  /** True when Pro/Ultra silently overflowed to the everyday continuation model. */
+  isProOverflow?: boolean;
+  /** True when Ultra stepped down to its stage-2 mid-tier frontier model (e.g. $8 -> $11 on 6.2 Sol). */
+  isUltraMidOverflow?: boolean;
+  /** True when a new Free device is within its flagship taste window and bonus budget. */
+  isFreeTaste?: boolean;
 }
 
-function upstreamTargetFor(tier: PlanTier, env: Env, config: ProxyConfig): UpstreamTarget {
-  if (tier === PLAN_FREE) {
+/**
+ * Estimated prompt size above which Pro uses the everyday model for that request. The flagship model
+ * bills long prompts at about double its normal rate, so one huge prompt could spend the month's
+ * allowance.
+ */
+export const PRO_FLAGSHIP_MAX_INPUT_TOKENS = 200_000;
+
+/**
+ * Set to `1` by the app on work nobody is waiting for (titles, memory, heartbeats, scheduled tasks).
+ * It can only move a Pro request to the cheaper everyday model, so it needs no authentication.
+ */
+export const BACKGROUND_REQUEST_HEADER = "x-gestu-background";
+
+/** Tells the app which Pro model answered: `flagship` or `everyday`. Never a provider's model id. */
+export const PRO_ROUTE_HEADER = "X-Gestu-Pro-Route";
+
+/** What a single request adds to the routing decision, beyond the month's spend. */
+export interface ProRoutingHints {
+  /** Managed images made this month. They share the spend meter but not the flagship allowance. */
+  imageCount?: number;
+  estimatedInputTokens?: number;
+  background?: boolean;
+  /** Epoch millis when a Free device's trial first started (stable across reinstalls). */
+  trialStartedAt?: number;
+  /** Current request timestamp (epoch millis) for time-bounded routing windows. */
+  now?: number;
+}
+
+/** The everyday upstream Pro falls back to, or `null` when the deployment configures none. */
+function proOverflowTarget(env: Env, config: ProxyConfig, tier: PlanTier): UpstreamTarget | null {
+  const baseUrl = config.proOverflowUpstreamBaseUrl?.trim() ?? "";
+  const modelId = config.proOverflowUpstreamModelId?.trim() ?? "";
+  if (baseUrl === "" || modelId === "") return null;
+  return {
+    tier,
+    baseUrl,
+    modelId,
+    apiKey: readProOverflowApiKey(env),
+    streamOptionsSupported: true,
+    isProOverflow: true,
+  };
+}
+
+/** Whether a Pro account has used its monthly flagship allowance. Image spend does not count. */
+export function resolveProOverflowActive(
+  tier: PlanTier,
+  config: ProxyConfig,
+  usedMicroUsd: number,
+  imageCount = 0,
+): boolean {
+  if (tier !== PLAN_PRO && tier !== PLAN_ULTRA) return false;
+  const overflowBase = config.proOverflowUpstreamBaseUrl?.trim() ?? "";
+  const overflowModel = config.proOverflowUpstreamModelId?.trim() ?? "";
+  const threshold =
+    tier === PLAN_ULTRA
+      ? (config.ultraOverflowThresholdMicroUsd ?? config.proOverflowThresholdMicroUsd ?? 0)
+      : (config.proOverflowThresholdMicroUsd ?? 0);
+  const chatMicroUsd = usedMicroUsd - Math.max(0, imageCount) * DEFAULT_IMAGE_COST_MICRO_USD;
+  return overflowBase !== "" && overflowModel !== "" && threshold > 0 && chatMicroUsd >= threshold;
+}
+
+/**
+ * True when a newly provisioned Free device qualifies for the time- and budget-capped taste of the
+ * flagship Pro model (`UPSTREAM_MODEL_ID`). Background jobs and oversized prompts stay on the
+ * everyday Free model so they never silently burn the taste allowance.
+ */
+export function isFreeTasteActive(
+  tier: PlanTier,
+  config: ProxyConfig,
+  frontierMicroUsd: number,
+  hints: ProRoutingHints = {},
+): boolean {
+  if (tier !== PLAN_FREE) return false;
+  if (hints.background === true) return false;
+  const windowHours = config.freeTasteWindowHours ?? 0;
+  const capMicroUsd = config.freeTasteCapMicroUsd ?? 0;
+  if (windowHours <= 0 || capMicroUsd <= 0) return false;
+  const tasteBase = config.proUpstreamBaseUrl?.trim() ?? "";
+  const tasteModel = (config.ultraUpstreamModelId?.trim() || config.proUpstreamModelId?.trim() || "");
+  if (tasteBase === "" || tasteModel === "" || tasteModel === config.freeUpstreamModelId) return false;
+  const trialStartedAt = hints.trialStartedAt ?? 0;
+  const now = hints.now ?? 0;
+  if (trialStartedAt <= 0 || now < trialStartedAt) return false;
+  if (now - trialStartedAt >= windowHours * 3_600_000) return false;
+  if ((hints.estimatedInputTokens ?? 0) > PRO_FLAGSHIP_MAX_INPUT_TOKENS) return false;
+  return frontierMicroUsd < capMicroUsd;
+}
+
+/** True when Ultra has crossed its stage-1 cap (e.g. $8) and should step down to its stage-2 model (e.g. 6.2 Sol) before stage-3 everyday overflow ($11). */
+export function resolveUltraMidOverflowActive(
+  tier: PlanTier,
+  config: ProxyConfig,
+  usedMicroUsd: number,
+  imageCount = 0,
+): boolean {
+  if (tier !== PLAN_ULTRA) return false;
+  const midModel = config.ultraMidOverflowModelId?.trim() ?? "";
+  const midThreshold = config.ultraMidOverflowThresholdMicroUsd ?? 0;
+  if (midModel === "" || midThreshold <= 0) return false;
+  const chatMicroUsd = usedMicroUsd - Math.max(0, imageCount) * DEFAULT_IMAGE_COST_MICRO_USD;
+  return chatMicroUsd >= midThreshold;
+}
+
+export function upstreamTargetFor(
+  tier: PlanTier,
+  env: Env,
+  config: ProxyConfig,
+  usedMicroUsd = 0,
+  hints: ProRoutingHints = {},
+): UpstreamTarget {
+  // New Free devices get a time- and spend-capped taste of the flagship model before dropping to
+  // the everyday Free upstream.
+  if (tier === PLAN_FREE && isFreeTasteActive(tier, config, usedMicroUsd, hints)) {
+    const tasteKey = readUpstreamApiKey(env);
+    const tasteModel = config.ultraUpstreamModelId?.trim() || config.proUpstreamModelId;
+    if (tasteKey !== "" && tasteModel !== "") {
+      return {
+        tier,
+        baseUrl: config.proUpstreamBaseUrl,
+        modelId: tasteModel,
+        apiKey: tasteKey,
+        streamOptionsSupported: true,
+        isFreeTaste: true,
+      };
+    }
+  }
+  // Both Free and Lite ($4.99/mo) route to the high-margin everyday upstream.
+  if (tier === PLAN_FREE || tier === PLAN_LITE) {
     return {
       tier,
       baseUrl: config.freeUpstreamBaseUrl,
@@ -145,17 +298,33 @@ function upstreamTargetFor(tier: PlanTier, env: Env, config: ProxyConfig): Upstr
       streamOptionsSupported: true,
     };
   }
+  const useEveryday =
+    hints.background === true ||
+    (tier === PLAN_PRO && (hints.estimatedInputTokens ?? 0) > PRO_FLAGSHIP_MAX_INPUT_TOKENS) ||
+    resolveProOverflowActive(tier, config, usedMicroUsd, hints.imageCount);
+  const everyday = useEveryday ? proOverflowTarget(env, config, tier) : null;
+  if (everyday !== null) return everyday;
+  if (tier === PLAN_ULTRA && resolveUltraMidOverflowActive(tier, config, usedMicroUsd, hints.imageCount)) {
+    return {
+      tier,
+      baseUrl: config.proUpstreamBaseUrl,
+      modelId: config.ultraMidOverflowModelId!,
+      apiKey: readUpstreamApiKey(env),
+      streamOptionsSupported: true,
+      isUltraMidOverflow: true,
+    };
+  }
   return {
     tier,
     baseUrl: config.proUpstreamBaseUrl,
-    modelId: config.proUpstreamModelId,
+    modelId: tier === PLAN_ULTRA ? config.ultraUpstreamModelId ?? "" : config.proUpstreamModelId,
     apiKey: readUpstreamApiKey(env),
     streamOptionsSupported: true,
   };
 }
 
 function upstreamKeyConfigured(tier: PlanTier, env: Env): boolean {
-  return tier === PLAN_FREE ? hasFreeUpstreamKey(env) : hasProUpstreamKey(env);
+  return tier === PLAN_FREE || tier === PLAN_LITE ? hasFreeUpstreamKey(env) : hasProUpstreamKey(env);
 }
 
 function requestedCompletionBudget(body: ChatCompletionRequest): number {
@@ -185,31 +354,41 @@ function requestedCompletionBudget(body: ChatCompletionRequest): number {
  *    budget check uses (`requestCompletionCapFor`), so the clamp cannot be bypassed by a huge
  *    requested value;
  *  * thinking depth is enforced server-side:
- *    - `mode === "reduced"` (past the monthly cost soft cap): keep reasoning on at
+ *    - `mode === "thinking_low"` (Free, past the monthly token degrade thresholds): thinking is
+ *      fixed at Low until rollover or the separate monthly spend limit.
+ *    - `mode === "reduced"` (legacy periods past the monthly cost soft cap): keep reasoning on at
  *      `reasoning_effort: "low"` (an explicit client off is honoured) — this is the efficiency mode
  *      that buys the margin back;
- *    - `mode === "normal"`: **high reasoning is enabled on both tiers**, Free included. A client
- *      that explicitly asked for no reasoning keeps it off; otherwise the request leaves with
- *      `thinking: { type: "enabled" }` and `reasoning_effort` defaulted to `"high"` when the caller
- *      did not name a depth. The Free tier is a full reasoning surface, and its US$0.35/month
- *      fair-use budget is sized for it.
+ *    - `mode === "normal"`: **Free and Lite always think at `high`**, even when the client says off:
+ *      released apps send "off" for every Free turn, which is a plan clamp, not a user's choice. On
+ *      Pro an explicit off is honoured; otherwise DeepSeek runs at `max` and GPT models at
+ *      `medium` (`low` when the client asked for it).
  */
 export function rewriteUpstreamBody(
   body: ChatCompletionRequest,
   config: ProxyConfig,
-  options: { mode?: QuotaMode; tier?: PlanTier; overrideModelId?: string } = {},
+  options: { mode?: QuotaMode; tier?: PlanTier; overrideModelId?: string; overrideBaseUrl?: string } = {},
 ): { body: ChatCompletionRequest; upstreamModel: string } {
   const tier: PlanTier = options.tier ?? tierForProductId(config.productId);
   const requested = typeof body.model === "string" ? body.model : "";
   const targetModel =
     options.overrideModelId ??
-    (tier === PLAN_FREE ? config.freeUpstreamModelId : config.proUpstreamModelId);
+    (tier === PLAN_FREE || tier === PLAN_LITE ? config.freeUpstreamModelId : config.proUpstreamModelId);
   const isAppFacingId =
     requested === MANAGED_MODEL_ALIAS ||
+    requested === LITE_MANAGED_MODEL_ALIAS ||
     requested === FREE_MANAGED_MODEL_ID ||
     requested === FREE_MANAGED_MODEL_ALIAS ||
     requested === LEGACY_FREE_MANAGED_MODEL_ID;
-  const upstreamModel = isAppFacingId ? targetModel : requested;
+  const everyday = (tier === PLAN_PRO || tier === PLAN_ULTRA) &&
+    !!options.overrideModelId && options.overrideModelId === config.proOverflowUpstreamModelId;
+  const ultraMidOverflow = tier === PLAN_ULTRA &&
+    !!options.overrideModelId &&
+    !!config.ultraMidOverflowModelId &&
+    options.overrideModelId === config.ultraMidOverflowModelId;
+  const upstreamModel = everyday || ultraMidOverflow ? targetModel
+    : tier === PLAN_ULTRA ? config.ultraUpstreamModelId ?? ""
+    : isAppFacingId ? targetModel : requested;
   const rewritten: ChatCompletionRequest = { ...body };
   if (upstreamModel !== "") rewritten["model"] = upstreamModel;
 
@@ -227,17 +406,63 @@ export function rewriteUpstreamBody(
   }
 
   const upstreamBaseUrl = (
-    tier === PLAN_FREE ? config.freeUpstreamBaseUrl : config.proUpstreamBaseUrl
+    options.overrideBaseUrl ??
+    (tier === PLAN_FREE || tier === PLAN_LITE ? config.freeUpstreamBaseUrl : config.proUpstreamBaseUrl)
   ).toLowerCase();
   // Azure AI Foundry / Azure OpenAI endpoints enforce strict OpenAI schema and reject DeepSeek's
   // custom `thinking` object even when serving a DeepSeek model.
   const isAzureUpstream =
     upstreamBaseUrl.includes("azure.com") || upstreamBaseUrl.includes("azure.cn");
+  const isOpenAiReasoningModel = (tier === PLAN_ULTRA && !everyday) || /^(?:gpt-[56]|o[134])/i.test(upstreamModel);
+  const rejectsNoneEffort = isOpenAiReasoningModel || /^muse-ember/i.test(upstreamModel);
   const isDeepSeekUpstream =
     !isAzureUpstream &&
     (upstreamModel.toLowerCase().includes("deepseek") || upstreamBaseUrl.includes("deepseek"));
 
-  if (mode === "reduced") {
+  // OpenAI GPT-5/6 & o-series reasoning models reject `max_tokens` (require `max_completion_tokens`)
+  // and reject non-default `temperature`/`top_p`. Normalize cleanly so mobile clients stay untouched.
+  if (isOpenAiReasoningModel) {
+    if (typeof rewritten["max_tokens"] === "number") {
+      if (typeof rewritten["max_completion_tokens"] !== "number") {
+        rewritten["max_completion_tokens"] = rewritten["max_tokens"];
+      }
+      delete rewritten["max_tokens"];
+    }
+    delete rewritten["temperature"];
+    delete rewritten["top_p"];
+  }
+
+  if (everyday) {
+    delete rewritten.reasoning;
+    if (isAzureUpstream) delete rewritten.thinking;
+    else rewritten.thinking = { type: "enabled" };
+    // Muse Ember overflow runs at Max for both Pro and Ultra; legacy non-Muse overflow keeps High/Max.
+    rewritten.reasoning_effort = /^muse-ember/i.test(upstreamModel) || tier === PLAN_ULTRA ? "max" : "high";
+  } else if (tier === PLAN_ULTRA) {
+    // Accept either input format and cap effort cleanly:
+    // - Ultra stage 2 (6.2 Sol, $8–$11): High effort (Low when reduced/disabled/requested low).
+    // - Ultra stage 1 (6.3 Astra, $0–$8): Adjustable up to High (Low / Medium / High; anything higher caps to High).
+    const nested = (body.reasoning as { effort?: unknown } | null)?.effort;
+    const effort = body.reasoning_effort ?? nested;
+    const disabled = (body.thinking as { type?: unknown } | null)?.type === "disabled";
+    delete rewritten.thinking;
+    delete rewritten.reasoning;
+    if (mode !== "normal" || disabled || effort === "none" || effort === "low" || effort === "minimal") {
+      rewritten.reasoning_effort = "low";
+    } else if (ultraMidOverflow) {
+      rewritten.reasoning_effort = "high";
+    } else if (effort === "high" || effort === "xhigh" || effort === "max") {
+      rewritten.reasoning_effort = "high";
+    } else {
+      rewritten.reasoning_effort = "medium";
+    }
+  } else if (mode === "thinking_low" || (tier === PLAN_FREE && mode === "reduced")) {
+    // Enforce the Free floor even when an older client sends a disabled thinking object.
+    delete rewritten.reasoning;
+    if (isDeepSeekUpstream) rewritten.thinking = { type: "enabled" };
+    else delete rewritten.thinking;
+    rewritten.reasoning_effort = "low";
+  } else if (mode === "reduced") {
     // Efficiency mode lowers thinking depth to "low" (instead of disabling reasoning) once the
     // $10.00 monthly soft cap is reached, unless the caller explicitly disabled thinking.
     const clientThinking = rewritten["thinking"];
@@ -258,8 +483,9 @@ export function rewriteUpstreamBody(
       } else {
         delete rewritten["thinking"];
       }
-      // Azure AI Foundry DeepSeek deployments reject "low" (HTTP 400) and accept only "high" or "none".
-      rewritten["reasoning_effort"] = isAzureUpstream ? "none" : "low";
+      // Azure AI Foundry DeepSeek deployments reject "low" (HTTP 400) and accept only "high" or "none";
+      // OpenAI GPT-5/6 and Muse Ember deployments reject "none" (HTTP 400) and accept "low"/"high"/"max".
+      rewritten["reasoning_effort"] = isAzureUpstream && !rejectsNoneEffort ? "none" : "low";
     }
   } else {
     // Normal mode: high reasoning is enabled on both tiers. Free used to have these fields stripped
@@ -271,23 +497,44 @@ export function rewriteUpstreamBody(
       typeof clientThinking === "object" &&
       (clientThinking as Record<string, unknown>)["type"] === "disabled";
 
-    if (clientDisabledThinking) {
-      // An explicit "off" from the app is a user decision, not a provider-dialect accident.
+    if (tier === PLAN_FREE || tier === PLAN_LITE) {
+      if (tier === PLAN_FREE) delete rewritten.reasoning;
+      // Free/Lite run Muse Ember at Max effort, GPT taste at Medium, and legacy everyday models at High.
+      rewritten["reasoning_effort"] = /^muse-ember/i.test(upstreamModel)
+        ? "max"
+        : isOpenAiReasoningModel
+          ? "medium"
+          : "high";
       if (isDeepSeekUpstream) {
-        rewritten["thinking"] = { type: "disabled" };
+        // Keep a client's enabled thinking object as sent (including any budget_tokens); anything
+        // else — disabled, another type, or no object — is replaced with a plain enabled object,
+        // so a client's "off" cannot turn Free/Lite thinking off.
+        const keepEnabledThinking =
+          clientThinking !== null &&
+          typeof clientThinking === "object" &&
+          !Array.isArray(clientThinking) &&
+          (clientThinking as Record<string, unknown>)["type"] === "enabled";
+        if (!keepEnabledThinking) {
+          rewritten["thinking"] = { type: "enabled" };
+        }
       } else {
         delete rewritten["thinking"];
       }
-      delete rewritten["reasoning_effort"];
-    } else if (tier === PLAN_FREE) {
-      // Free thinking is locked to the route default: whatever depth a client names is dropped, so
-      // the app's locked "Default" row and a direct API caller get the same thing. The default keeps
-      // Free turns fast and tool-loop safe.
-      delete rewritten["reasoning_effort"];
+    } else if (clientDisabledThinking) {
+      // An explicit "off" on Pro is the user's decision. Each provider spells it differently, and
+      // dropping both fields would leave the provider's own default, which is thinking on.
       if (isDeepSeekUpstream) {
         rewritten["thinking"] = { type: "disabled" };
+        delete rewritten["reasoning_effort"];
       } else {
         delete rewritten["thinking"];
+        if (rejectsNoneEffort) {
+          rewritten["reasoning_effort"] = "low";
+        } else if (isAzureUpstream) {
+          rewritten["reasoning_effort"] = "none";
+        } else {
+          delete rewritten["reasoning_effort"];
+        }
       }
     } else {
       if (!isDeepSeekUpstream) {
@@ -298,13 +545,17 @@ export function rewriteUpstreamBody(
         // Default-on on Pro normal mode when no thinking config was supplied.
         rewritten["thinking"] = { type: "enabled" };
       }
-      if (isDeepSeekUpstream && rewritten["reasoning_effort"] === undefined) {
-        rewritten["reasoning_effort"] = "high";
-      }
-      // Gestu Managed AI offers no Max tier: a "max"/"xhigh" request is served at High.
-      if (rewritten["reasoning_effort"] === "max" || rewritten["reasoning_effort"] === "xhigh") {
-        rewritten["reasoning_effort"] = "high";
-      }
+      // Pro runs GPT-6.2 Sol up to High effort (honouring low/medium if explicitly requested),
+      // and DeepSeek/Muse at Max.
+      const nestedEffort = (body.reasoning as { effort?: unknown } | null)?.effort;
+      const requestedEffort = body["reasoning_effort"] ?? nestedEffort;
+      rewritten["reasoning_effort"] = isOpenAiReasoningModel
+        ? requestedEffort === "low"
+          ? "low"
+          : requestedEffort === "medium"
+            ? "medium"
+            : "high"
+        : "max";
     }
   }
 
@@ -315,7 +566,12 @@ export function rewriteUpstreamBody(
         typeof rewritten["max_tokens"] === "number" && rewritten["max_tokens"] > 0
           ? Math.floor(rewritten["max_tokens"])
           : maxCompletionCap;
-      rewritten["max_tokens"] = Math.min(existingMax, maxCompletionCap);
+      if (isOpenAiReasoningModel) {
+        rewritten["max_completion_tokens"] = Math.min(existingMax, maxCompletionCap);
+        delete rewritten["max_tokens"];
+      } else {
+        rewritten["max_tokens"] = Math.min(existingMax, maxCompletionCap);
+      }
     }
   }
 
@@ -337,12 +593,21 @@ export function rewriteUpstreamBody(
  * downgraded, so a client cannot probe which upstream a key is bound to.
  */
 export function isAllowedModel(requested: string, config: ProxyConfig, tier: PlanTier = "pro"): boolean {
+  if (tier === PLAN_ULTRA) {
+    return requested === ULTRA_MANAGED_MODEL_ALIAS || requested === MANAGED_MODEL_ALIAS;
+  }
+  if (requested === ULTRA_MANAGED_MODEL_ALIAS) return false;
+  if (config.ultraUpstreamModelId && requested === config.ultraUpstreamModelId) return false;
   if (tier === PLAN_FREE) {
     return (
       requested === FREE_MANAGED_MODEL_ID ||
       requested === FREE_MANAGED_MODEL_ALIAS ||
       requested === LEGACY_FREE_MANAGED_MODEL_ID
     );
+  }
+  if (tier === PLAN_LITE) {
+    if (requested === LITE_MANAGED_MODEL_ALIAS) return true;
+    return config.exposedModels.includes(requested);
   }
   if (requested === MANAGED_MODEL_ALIAS) return true;
   // Operators may expose the upstream ids as well; an empty list means "alias only".
@@ -353,11 +618,18 @@ export function isAllowedModel(requested: string, config: ProxyConfig, tier: Pla
  * The model id a response should carry: the id the client asked for, never the upstream's.
  *
  * For the Free route a missing/alias model resolves to the public `FREE_MANAGED_MODEL_ID`, which is
- * the id the app itself labels; for Pro a missing model resolves to the managed alias.
+ * the id the app itself labels; for Lite it resolves to `LITE_MANAGED_MODEL_ALIAS`; for Pro a
+ * missing model resolves to the Pro managed alias.
  */
 export function clientVisibleModel(requested: string, tier: PlanTier): string {
   if (tier === PLAN_FREE) {
     return requested === LEGACY_FREE_MANAGED_MODEL_ID ? LEGACY_FREE_MANAGED_MODEL_ID : FREE_MANAGED_MODEL_ID;
+  }
+  if (tier === PLAN_LITE) {
+    return requested !== "" ? requested : LITE_MANAGED_MODEL_ALIAS;
+  }
+  if (tier === PLAN_ULTRA) {
+    return requested === MANAGED_MODEL_ALIAS ? MANAGED_MODEL_ALIAS : ULTRA_MANAGED_MODEL_ALIAS;
   }
   return requested !== "" ? requested : MANAGED_MODEL_ALIAS;
 }
@@ -375,6 +647,10 @@ export interface AuthorizedCaller {
    * and expired grants are still refused: a state is not a limit.
    */
   exempt: boolean;
+  /** Monthly Sol/Astra spend, independent of the image and DeepSeek counters. */
+  frontierMicroUsd?: number;
+  /** Month-to-date managed image count from LicenceMeter (when DO-backed). */
+  imageCount?: number;
 }
 
 /** Allowance shown for the operator master key: a real number, not a cap it can ever reach. */
@@ -485,6 +761,8 @@ function operatorCaller(now: number): AuthorizedCaller {
         promptHash: input.promptHash,
       },
     );
+    const frontierMicroUsd = outcome.usage.frontierMicroUsd ?? Math.max(0,
+      outcome.usage.usedMicroUsd - outcome.usage.imageCount * DEFAULT_IMAGE_COST_MICRO_USD);
     const tier = outcome.usage.tier ?? tierForProductId(outcome.state.plan || record.productId);
     const quota: QuotaHeaderInput = {
       usedTokens: outcome.usage.usedPpm,
@@ -529,7 +807,16 @@ function operatorCaller(now: number): AuthorizedCaller {
       // Exempt device that would otherwise have been stopped by a cap, window or seat limit: serve
       // it in normal mode with no lease. The header snapshot above keeps the metered numbers, so
       // the client still renders a quota bar rather than a blank.
-      return { record, quota, mode: "normal", tier, leaseId: "", exempt };
+      return {
+        record,
+        quota,
+        mode: "normal",
+        tier,
+        leaseId: "",
+        exempt,
+        frontierMicroUsd,
+        imageCount: outcome.usage.imageCount,
+      };
     }
 
     return {
@@ -539,6 +826,8 @@ function operatorCaller(now: number): AuthorizedCaller {
       tier,
       leaseId: outcome.leaseId,
       exempt,
+      frontierMicroUsd,
+      imageCount: outcome.usage.imageCount,
     };
   }
 
@@ -547,31 +836,37 @@ function operatorCaller(now: number): AuthorizedCaller {
   // the device's month. Pro keys have no `meterId`, so this is their key id, exactly as before.
   const meterId = record.meterId ?? record.keyId;
   const tierUsage = await readTierUsage(env.PRO_KV, meterId, now);
-  const outputLimit = monthlyOutputTokenLimitFor(record.productId);
-  const inputLimit = monthlyInputTokenLimitFor(record.productId);
   const rawQuota = await readQuota(env.PRO_KV, meterId, tokenLimitFor(record.productId, config), now);
+  // Permanent-Free (Free tier, periods from 2027-01): the limits below are the thinking-degrade
+  // token thresholds, never a hard stop — identical to the LicenceMeter DO summary, whose
+  // The separate monthly cost limit still applies.
+  // Earlier periods resolve to the legacy hard caps and `normal` mode, unchanged.
+  const caps = effectiveTierCapsFor(tierUsage, record.productId, rawQuota.periodId);
+  const outputLimit = caps.outputLimit;
+  const inputLimit = caps.inputLimit;
   const quota: QuotaHeaderInput = {
-    // The app's meter shows the *output* allowance — the number the plan advertises (200,000 Free,
-    // 1,500,000 Pro). The month's input cost control is enforced below and exposed in dedicated headers.
+    // The app's meter shows the *output* allowance — the number the plan advertises (200,000 Free
+    // pre-2027-01, 1,500,000 Pro; post-grace Free reports its 500,000 thinking threshold).
+    // The month's input cost control is enforced below and exposed in dedicated headers.
     usedTokens: tierUsage.outputTokens,
     limitTokens: outputLimit,
     periodId: rawQuota.periodId,
     renewsAt: rawQuota.renewsAt,
     unit: record.quotaUnit ?? QUOTA_UNIT_TOKENS,
-    mode: "normal",
+    mode: caps.mode,
     inputTokensUsed: tierUsage.inputTokens,
     inputTokensLimit: inputLimit,
     outputTokensUsed: tierUsage.outputTokens,
     outputTokensLimit: outputLimit,
   };
 
-  if (!isGrantActive(record.status, record.expiresAt, now)) {
+  if (!isGrantActiveForTier(record.status, record.expiresAt, now, record.productId)) {
     const reason = record.status === "revoked" ? DENIAL.REVOKED : DENIAL.EXPIRED;
-    if (!exempt && tier === PLAN_FREE && reason === DENIAL.EXPIRED) {
+    if (!exempt && tier === PLAN_FREE && reason === DENIAL.EXPIRED && !caps.permanentFree) {
       await recordFunnelEventOnce(env, "trial_cap_hit", meterId, now);
     }
     const message =
-      tier === PLAN_FREE && reason === DENIAL.EXPIRED
+      tier === PLAN_FREE && reason === DENIAL.EXPIRED && !caps.permanentFree
         ? "Your 7-day Gestu Free trial has ended. Upgrade to Gestu Pro, use an on-device model, or add your own API key in Settings."
         : `This ${tierLabel(tier)} subscription is ${record.status}. Renew it in Google Play, or add your own API key in Settings.`;
     return subscriptionInactiveResponse(reason, message, quotaHeaders(quota));
@@ -580,8 +875,11 @@ function operatorCaller(now: number): AuthorizedCaller {
   // Belt-and-braces combined ceiling. The split caps below are the product promise; this catches a
   // counter that drifted and keeps `used` from ever exceeding what the two caps allow together.
   // An exempt device is not held to either: its counters are never written, so they stay at zero,
-  // but the check is skipped explicitly rather than relying on that.
-  if (!exempt) {
+  // but the check is skipped explicitly. Permanent Free has a spend cap independent of thinking.
+  if (!exempt && tier === PLAN_FREE && (tierUsage.freeMicroUsd ?? 0) >= DEFAULT_FREE_MONTHLY_CAP_MICRO_USD) {
+    return quotaExceededResponse(quota, {}, "Gestu Free monthly usage allowance reached. Resets on the 1st.", "quota_exceeded");
+  }
+  if (!exempt && !caps.permanentFree) {
     if (rawQuota.limitTokens > 0 && rawQuota.usedTokens >= rawQuota.limitTokens) {
       if (tier === PLAN_FREE) {
         await recordFunnelEventOnce(env, "trial_cap_hit", meterId, now);
@@ -598,7 +896,7 @@ function operatorCaller(now: number): AuthorizedCaller {
     }
   }
 
-  return { record, quota, mode: "normal", tier, leaseId: "", exempt };
+  return { record, quota, mode: caps.mode, tier, leaseId: "", exempt, frontierMicroUsd: tierUsage.frontierMicroUsd };
 }
 
 /**
@@ -704,11 +1002,18 @@ export async function handleChatCompletions(
     }
   }
 
-  const target = upstreamTargetFor(caller.tier, env, config);
-  if (!upstreamKeyConfigured(caller.tier, env)) {
+  const background = request.headers.get(BACKGROUND_REQUEST_HEADER) === "1";
+  let target = upstreamTargetFor(caller.tier, env, config, caller.frontierMicroUsd ?? 0, {
+    background,
+    trialStartedAt: caller.record.trialStartedAt,
+    now,
+  });
+  const ultraUnavailable = caller.tier === PLAN_ULTRA &&
+    (!config.ultraUpstreamModelId || !target.modelId || !target.apiKey || !/^https:\/\/[a-z0-9.-]+\.azure\.com\/openai\/v1$/i.test(target.baseUrl));
+  if (ultraUnavailable || (!upstreamKeyConfigured(caller.tier, env) && target.apiKey === "")) {
     await releaseCallerLease(caller, env);
     console.error(
-      `proxy: ${caller.tier} upstream credential is not configured — refusing to forward (fail closed)`,
+      `proxy: ${caller.tier} upstream is not configured — refusing to forward (fail closed)`,
     );
     return new Response(
       JSON.stringify({
@@ -832,6 +1137,13 @@ export async function handleChatCompletions(
   }
 
   const estimatedInputTokens = Math.ceil(requestBytes / 4);
+  // The prompt is readable now, so let its size and purpose decide the Pro model too.
+  target = upstreamTargetFor(caller.tier, env, config, caller.frontierMicroUsd ?? 0, {
+    estimatedInputTokens,
+    background,
+    trialStartedAt: caller.record.trialStartedAt,
+    now,
+  });
   const maxInputTokens = maxInputTokensFor(caller.tier);
   if (estimatedInputTokens > maxInputTokens) {
     await releaseCallerLease(caller, env);
@@ -890,9 +1202,14 @@ export async function handleChatCompletions(
     );
   }
 
+  // Ensure model-less Pro requests carry the selected deployment for metering.
+  if (caller.tier === PLAN_PRO && !requestedModel) parsedBody.model = MANAGED_MODEL_ALIAS;
   const { body, upstreamModel } = rewriteUpstreamBody(parsedBody, config, {
     mode: caller.mode,
     tier: caller.tier,
+    ...(target.isProOverflow || target.isUltraMidOverflow || target.isFreeTaste
+      ? { overrideModelId: target.modelId, overrideBaseUrl: target.baseUrl }
+      : {}),
   });
   const streamRequested = parsedBody.stream === true;
   const acceptHeader = streamRequested ? "text/event-stream" : "application/json";
@@ -901,12 +1218,41 @@ export async function handleChatCompletions(
   let upstream: Response | null = null;
   let activeUpstreamModel = upstreamModel;
 
+  // Paid chat fallback: when the flagship model is busy or down, the everyday model answers at once
+  // instead of the user waiting out a rate limit.
+  const proEveryday = (caller.tier === PLAN_PRO || caller.tier === PLAN_ULTRA) && !target.isProOverflow
+    ? proOverflowTarget(env, config, caller.tier) : null;
+
   try {
-    upstream = await postChatCompletions(target, body, acceptHeader);
+    upstream =
+      proEveryday !== null
+        ? await postChatCompletions(target, body, acceptHeader)
+        : await postChatCompletionsWithRateLimitRetry(target, body, acceptHeader, caller.tier);
   } catch (error) {
     console.error(
       `proxy: ${caller.tier} upstream fetch failed (${error instanceof Error ? error.name : "unknown"})`,
     );
+  }
+
+  if (proEveryday !== null && (upstream === null || upstream.status === 429 || upstream.status >= 500)) {
+    console.warn(`proxy: ${caller.tier} flagship unavailable (${upstream?.status ?? "no answer"}); using the everyday model`);
+    await upstream?.body?.cancel();
+    upstream = null;
+    const everyday = rewriteUpstreamBody(parsedBody, config, {
+      mode: caller.mode,
+      tier: caller.tier,
+      overrideModelId: proEveryday.modelId,
+      overrideBaseUrl: proEveryday.baseUrl,
+    });
+    target = proEveryday;
+    activeUpstreamModel = everyday.upstreamModel;
+    try {
+      upstream = await postChatCompletionsWithRateLimitRetry(proEveryday, everyday.body, acceptHeader, caller.tier);
+    } catch (error) {
+      console.error(
+        `proxy: ${caller.tier} everyday upstream fetch failed (${error instanceof Error ? error.name : "unknown"})`,
+      );
+    }
   }
 
   // Some OpenAI-compatible providers reject `stream_options`. The Free upstream is the one we
@@ -936,6 +1282,7 @@ export async function handleChatCompletions(
   // the default upstream (that would be a silent second provider), and it is configuration the
   // operator owns, not a residency promise.
   const canTryFallbackUpstream =
+    caller.tier !== PLAN_ULTRA &&
     caller.tier !== PLAN_FREE &&
     config.upstreamFallbackBaseUrl !== undefined &&
     config.upstreamFallbackBaseUrl !== "" &&
@@ -984,41 +1331,145 @@ export async function handleChatCompletions(
 
   if (!upstream.ok) {
     await releaseCallerLease(caller, env);
+    // Operator log only: the provider's own error code and message, so a 400 can be diagnosed
+    // from the Worker log. Nothing here reaches the client, and no request content is logged.
+    console.warn(`proxy: ${caller.tier} upstream ${upstream.status}: ${await upstreamErrorSummary(upstream)}`);
     return sanitizedUpstreamFailure(upstream.status, caller);
   }
 
+  const withProRoute = (response: Response): Response => {
+    if (caller.tier === PLAN_PRO || caller.tier === PLAN_ULTRA) {
+      response.headers.set(PRO_ROUTE_HEADER, target.isProOverflow === true ? "everyday" : "flagship");
+    }
+    return response;
+  };
+
   const isStream = upstream.headers.get("content-type")?.includes("text/event-stream") === true;
   if (isStream) {
-    return streamedCompletion({
+    return withProRoute(await streamedCompletion({
       upstream,
       caller,
       env,
       config,
       upstreamModel: activeUpstreamModel,
+      upstreamBaseUrl: target.baseUrl,
       visibleModel,
       requestBytes,
       now,
       ctx,
-    });
+    }));
   }
-  return bufferedCompletion({
+  return withProRoute(await bufferedCompletion({
     upstream,
     caller,
     env,
     config,
     upstreamModel: activeUpstreamModel,
+    upstreamBaseUrl: target.baseUrl,
     visibleModel,
     requestBytes,
     now,
-  });
+  }));
+}
+
+/** How many times a provider rate limit (429) is retried before the client sees "busy". */
+export const UPSTREAM_RATE_LIMIT_RETRIES = 2;
+/** Wait used when the provider's 429 names no delay. */
+export const UPSTREAM_RATE_LIMIT_DEFAULT_WAIT_MS = 1_500;
+/** Longest single wait honoured, so a long `Retry-After` fails fast instead of holding the request. */
+export const UPSTREAM_RATE_LIMIT_MAX_WAIT_MS = 6_000;
+
+/**
+ * How long to wait before retrying a provider 429: `retry-after-ms`, else `retry-after` (seconds),
+ * else the default, clamped to `[0, UPSTREAM_RATE_LIMIT_MAX_WAIT_MS]`. Returns `null` when the
+ * provider asks for longer than the cap, so the caller gives up rather than retrying too early.
+ */
+export function upstreamRetryDelayMs(response: Response): number | null {
+  const ms = Number.parseFloat(response.headers.get("retry-after-ms") ?? "");
+  const seconds = Number.parseFloat(response.headers.get("retry-after") ?? "");
+  const wanted = Number.isFinite(ms)
+    ? ms
+    : Number.isFinite(seconds)
+      ? seconds * 1_000
+      : UPSTREAM_RATE_LIMIT_DEFAULT_WAIT_MS;
+  if (wanted > UPSTREAM_RATE_LIMIT_MAX_WAIT_MS) return null;
+  return Math.max(0, Math.ceil(wanted));
+}
+
+/**
+ * Posts a chat-completions body and, when the provider answers with a rate limit (429), waits the
+ * delay it names and tries again, up to `UPSTREAM_RATE_LIMIT_RETRIES` times. Azure enforces its
+ * tokens-per-minute limit over short windows, so a burst (an agent's tool loop) is usually admitted
+ * a second or two later; retrying here keeps that burst from surfacing as "busy". Any other status
+ * is returned as-is on the first answer.
+ */
+async function postChatCompletionsWithRateLimitRetry(
+  target: UpstreamTarget,
+  body: ChatCompletionRequest,
+  acceptHeader: string,
+  tier: PlanTier,
+): Promise<Response> {
+  let response = await postChatCompletions(target, body, acceptHeader);
+  for (let attempt = 1; attempt <= UPSTREAM_RATE_LIMIT_RETRIES && response.status === 429; attempt++) {
+    const waitMs = upstreamRetryDelayMs(response);
+    if (waitMs === null) break;
+    console.warn(`proxy: ${tier} upstream 429, retry ${attempt}/${UPSTREAM_RATE_LIMIT_RETRIES} in ${waitMs}ms`);
+    await response.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    response = await postChatCompletions(target, body, acceptHeader);
+  }
+  return response;
 }
 
 /** POSTs one chat-completions body to a managed upstream with that upstream's own credential. */
-function postChatCompletions(
+async function postChatCompletions(
   target: UpstreamTarget,
   body: ChatCompletionRequest,
   acceptHeader: string,
 ): Promise<Response> {
+  const effectiveModel = typeof body.model === "string" && body.model !== "" ? body.model : target.modelId;
+  if (!target.isProOverflow && (target.tier === PLAN_ULTRA || requiresResponsesApi(effectiveModel))) {
+    const responsesBody = chatCompletionsToResponsesRequest(body);
+    const upstream = await fetch(`${target.baseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${target.apiKey}`,
+        "content-type": "application/json",
+        accept: acceptHeader,
+      },
+      body: JSON.stringify(responsesBody),
+    });
+    if (!upstream.ok) return upstream;
+
+    const isStream = upstream.headers.get("content-type")?.includes("text/event-stream") === true;
+    if (isStream && upstream.body) {
+      const translated = upstream.body.pipeThrough(
+        createResponsesToChatCompletionsStream(effectiveModel),
+      );
+      return new Response(translated, {
+        status: upstream.status,
+        headers: upstream.headers,
+      });
+    }
+    const rawJson = (await upstream.json()) as Record<string, unknown>;
+    if (target.tier === PLAN_ULTRA) {
+      // Record only routing metadata. The public response keeps the managed alias.
+      const effort = (rawJson.reasoning as { effort?: unknown } | null)?.effort;
+      console.info(JSON.stringify({
+        evt: "ultra.route",
+        deployment: responsesBody.model,
+        sentEffort: responsesBody.reasoning?.effort,
+        returnedModel: typeof rawJson.model === "string" ? rawJson.model : null,
+        returnedEffort: typeof effort === "string" ? effort : null,
+      }));
+    }
+    const converted = responsesJsonToChatCompletion(rawJson, effectiveModel);
+    return new Response(JSON.stringify(converted), {
+      status: upstream.status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
   return fetch(`${target.baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
@@ -1028,6 +1479,25 @@ function postChatCompletions(
     },
     body: JSON.stringify(body),
   });
+}
+
+/**
+ * The provider's error `code` and `message` from a failed upstream response, trimmed for the log.
+ *
+ * Reads only the documented error envelope (`{error: {code, message, param}}`), never the request,
+ * and caps the length so an unexpected body cannot flood the log. Returns a placeholder when the
+ * body is not that shape.
+ */
+export async function upstreamErrorSummary(response: Response): Promise<string> {
+  try {
+    const text = await response.clone().text();
+    const parsed = JSON.parse(text) as { error?: { code?: unknown; message?: unknown; param?: unknown } };
+    const err = parsed.error ?? {};
+    const parts = [err.code, err.param, err.message].filter((v) => typeof v === "string" && v !== "");
+    return parts.length > 0 ? parts.join(" | ").slice(0, 300) : "(no error envelope)";
+  } catch {
+    return "(unreadable error body)";
+  }
 }
 
 /**
@@ -1096,8 +1566,9 @@ function jsonProxyError(
   code: string,
   message: string,
   headers: Record<string, string>,
+  param: string | null = null,
 ): Response {
-  return new Response(JSON.stringify({ error: { message, type, code, param: null } }), {
+  return new Response(JSON.stringify({ error: { message, type, code, param } }), {
     status,
     headers: { ...headers, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
@@ -1109,22 +1580,42 @@ async function persistDetailedUsage(input: {
   config: ProxyConfig;
   detailed: DetailedUsage;
   now: number;
+  upstreamModel?: string;
+  upstreamBaseUrl?: string;
 }): Promise<void> {
   const { caller, env, config, detailed, now } = input;
   const totalTokens = detailed.promptTokens + detailed.completionTokens;
 
   // Emitted before any branch: the Pro path returns early (its exact counters live in the
   // Durable Object), and telemetry must cover both tiers or the report has a hole in it.
-  reportUsageTelemetry(env, caller, detailed, now);
+  reportUsageTelemetry(env, caller, detailed, now, input.upstreamModel);
 
   // An exempt device is never metered: no allowance is consumed, no spend is accumulated against
   // the licence meter, and no counter can drift toward a cap that does not apply to it. Telemetry
   // above still records the request, so usage stays visible in the operator report.
   if (caller.exempt) return;
 
-  if (caller.record.licenceId && hasLiveLicenceMeter(env)) {
+  const isFreeTaste =
+    caller.tier === PLAN_FREE &&
+    !!input.upstreamModel &&
+    input.upstreamModel !== config.freeUpstreamModelId &&
+    (input.upstreamModel === config.proUpstreamModelId || input.upstreamModel === config.ultraUpstreamModelId);
+  const frontier =
+    isFreeTaste ||
+    ((caller.tier === PLAN_PRO || caller.tier === PLAN_ULTRA) &&
+      !!input.upstreamModel &&
+      input.upstreamModel !== config.proOverflowUpstreamModelId &&
+      (input.upstreamModel === config.proUpstreamModelId ||
+        input.upstreamModel === config.ultraUpstreamModelId ||
+        (!!config.ultraMidOverflowModelId && input.upstreamModel === config.ultraMidOverflowModelId)));
+  const licenceBacked = caller.record.licenceId && hasLiveLicenceMeter(env);
+  let frontierMicroUsd = 0;
+  let freeMicroUsd = 0;
+  if (licenceBacked || frontier || caller.tier === PLAN_FREE) {
+    const useEverydayUpstream = caller.tier === PLAN_FREE || caller.tier === PLAN_LITE;
     const upstreamBase =
-      caller.tier === PLAN_FREE ? config.freeUpstreamBaseUrl : config.proUpstreamBaseUrl;
+      input.upstreamBaseUrl ??
+      (useEverydayUpstream ? config.freeUpstreamBaseUrl : config.proUpstreamBaseUrl);
     let upstreamHost: string | undefined;
     try {
       upstreamHost = new URL(upstreamBase).hostname.toLowerCase();
@@ -1133,24 +1624,35 @@ async function persistDetailedUsage(input: {
     }
     const costMicroUsd = calculateCostMicroUsd({
       usage: detailed,
-      model: caller.tier === PLAN_FREE ? config.freeUpstreamModelId : config.proUpstreamModelId,
+      model:
+        input.upstreamModel ??
+        (useEverydayUpstream ? config.freeUpstreamModelId : config.proUpstreamModelId),
       upstreamHost,
       priceTable: config.priceTable ?? DEFAULT_PRICE_TABLE,
       now,
     });
-    await callLicenceMeter(env.LICENCE_METER, caller.record.licenceId, "recordSpend", {
-      periodId: periodIdFor(now),
-      costMicroUsd,
-      tokens: totalTokens,
-      inputTokens: detailed.promptTokens,
-      outputTokens: detailed.completionTokens,
-      leaseId: caller.leaseId,
-      now,
-    });
-    if (caller.tier !== PLAN_FREE) {
-      return;
+    frontierMicroUsd = frontier ? costMicroUsd : 0;
+    if (caller.record.licenceId && licenceBacked) {
+      await callLicenceMeter(env.LICENCE_METER, caller.record.licenceId, "recordSpend", {
+        frontierMicroUsd,
+        periodId: periodIdFor(now),
+        costMicroUsd,
+        tokens: totalTokens,
+        inputTokens: detailed.promptTokens,
+        outputTokens: detailed.completionTokens,
+        leaseId: caller.leaseId,
+        now,
+      });
+      if (caller.tier !== PLAN_FREE) {
+        return;
+      }
     }
-    await recordFreeGlobalSpend(env, costMicroUsd, now);
+    if (caller.tier === PLAN_FREE) {
+      // Bonus flagship taste spend is tracked in `frontierMicroUsd` and does not consume Free's
+      // $1/mo everyday budget, though it still counts toward the global daily emergency cap.
+      freeMicroUsd = isFreeTaste ? 0 : costMicroUsd;
+      await recordFreeGlobalSpend(env, costMicroUsd, now);
+    }
   }
 
   if (totalTokens > 0) {
@@ -1159,7 +1661,7 @@ async function persistDetailedUsage(input: {
     // not the key id: a Free key rotates its secret on reinstall but the device's monthly
     // allowance must survive that rotation.
     const meterId = caller.record.meterId ?? caller.record.keyId;
-    await recordTierUsage(env.PRO_KV, meterId, detailed.promptTokens, detailed.completionTokens, now);
+    await recordTierUsage(env.PRO_KV, meterId, detailed.promptTokens, detailed.completionTokens, now, frontierMicroUsd, freeMicroUsd);
   }
 }
 
@@ -1184,6 +1686,7 @@ function reportUsageTelemetry(
   caller: AuthorizedCaller,
   detailed: DetailedUsage,
   now: number,
+  model?: string,
 ): void {
   const meterId = caller.record.meterId ?? caller.record.keyId;
   const total = detailed.promptTokens + detailed.completionTokens;
@@ -1192,6 +1695,7 @@ function reportUsageTelemetry(
     console.log(
       JSON.stringify({
         evt: "chat.usage",
+        model,
         at: new Date(now).toISOString(),
         meter: shortId(meterId),
         tier: caller.tier,
@@ -1201,6 +1705,7 @@ function reportUsageTelemetry(
         cacheHit: detailed.cacheHitTokens,
         cacheMiss: detailed.cacheMissTokens,
         total,
+        exempt: Boolean(caller.exempt),
       }),
     );
   } catch {
@@ -1211,10 +1716,26 @@ function reportUsageTelemetry(
   if (analytics === undefined) return;
   try {
     analytics.writeDataPoint({
-      // One index: Analytics Engine samples on it, so per-meter rows stay attributable.
-      indexes: [meterId],
-      blobs: [caller.tier, caller.record.productId ?? "", caller.record.licenceId ?? ""],
-      doubles: [detailed.promptTokens, detailed.completionTokens, total, now],
+      // One index (max 96 bytes): Analytics Engine samples on it, so per-meter rows stay attributable.
+      indexes: [meterId.slice(0, 96)],
+      blobs: [
+        caller.tier,
+        caller.record.productId ?? "",
+        caller.record.licenceId ?? "",
+        meterId,
+        caller.exempt ? "exempt" : "standard",
+        model ?? "",
+      ],
+      doubles: [
+        detailed.promptTokens,
+        detailed.completionTokens,
+        total,
+        now,
+        detailed.cacheHitTokens,
+        detailed.cacheMissTokens,
+        detailed.cacheWriteTokens ?? 0,
+        detailed.cacheWrite12hTokens ?? 0,
+      ],
     });
   } catch {
     // Same rule: telemetry is best-effort.
@@ -1227,11 +1748,12 @@ async function bufferedCompletion(input: {
   env: Env;
   config: ProxyConfig;
   upstreamModel: string;
+  upstreamBaseUrl?: string;
   visibleModel: string;
   requestBytes: number;
   now: number;
 }): Promise<Response> {
-  const { upstream, caller, env, config, upstreamModel, visibleModel, requestBytes, now } = input;
+  const { upstream, caller, env, config, upstreamModel, upstreamBaseUrl, visibleModel, requestBytes, now } = input;
   const text = await upstream.text();
 
   let parsed: unknown = null;
@@ -1272,12 +1794,19 @@ async function bufferedCompletion(input: {
     detailed = estimateFallbackUsage(requestBytes, new TextEncoder().encode(text).byteLength);
   }
 
-  await persistDetailedUsage({ caller, env, config, detailed, now });
+  await persistDetailedUsage({ caller, env, config, detailed, now, upstreamModel, upstreamBaseUrl });
 
   const headers = safeUpstreamHeaders(upstream);
   for (const [name, value] of Object.entries(proxyHeaders(caller.quota))) headers.set(name, value);
   // The client sees the model id it asked for, never the upstream's.
-  return new Response(rewriteModelInJsonBody(text, upstreamModel, visibleModel), {
+  // Pro/Ultra clients enforce reasoning echo on Chat Completions; ensure tool-calling turns on
+  // everyday/overflow upstreams always carry non-blank reasoning_content.
+  const ensureToolCallReasoning = caller.tier === PLAN_PRO || caller.tier === PLAN_ULTRA;
+  const rewrittenBody = rewriteModelInJsonBody(text, upstreamModel, visibleModel);
+  const responseBody = ensureToolCallReasoning
+    ? ensureToolCallReasoningInJsonBody(rewrittenBody)
+    : rewrittenBody;
+  return new Response(responseBody, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
@@ -1293,19 +1822,23 @@ function streamedCompletion(input: {
   env: Env;
   config: ProxyConfig;
   upstreamModel: string;
+  upstreamBaseUrl?: string;
   visibleModel: string;
   requestBytes: number;
   now: number;
   ctx?: ExecutionContext;
 }): Response {
-  const { upstream, caller, env, config, upstreamModel, visibleModel, requestBytes, now, ctx } = input;
+  const { upstream, caller, env, config, upstreamModel, upstreamBaseUrl, visibleModel, requestBytes, now, ctx } = input;
   if (upstream.body === null) {
     void releaseCallerLease(caller, env);
     console.error("proxy: upstream returned an event stream with no body");
     return new Response(null, { status: 502, headers: proxyHeaders(caller.quota) });
   }
 
-  const aliased = upstream.body.pipeThrough(createModelAliasRewriter(upstreamModel, visibleModel));
+  const ensureToolCallReasoning = caller.tier === PLAN_PRO || caller.tier === PLAN_ULTRA;
+  const aliased = upstream.body.pipeThrough(
+    createModelAliasRewriter(upstreamModel, visibleModel, { ensureToolCallReasoning }),
+  );
   const [toClient, toInspector] = aliased.tee();
 
   // The meter branch is detached from the client response, so it is also detached from the
@@ -1318,6 +1851,7 @@ function streamedCompletion(input: {
     config,
     now,
     upstreamModel,
+    upstreamBaseUrl,
     requestBytes,
   }).catch((error) => {
     console.error(
@@ -1364,9 +1898,10 @@ async function meterStream(input: {
   config: ProxyConfig;
   now: number;
   upstreamModel: string;
+  upstreamBaseUrl?: string;
   requestBytes: number;
 }): Promise<void> {
-  const { stream, caller, env, config, now, requestBytes } = input;
+  const { stream, caller, env, config, now, upstreamModel, upstreamBaseUrl, requestBytes } = input;
   const inspector = new SseInspector();
   const reader = stream.getReader();
   let firstTokenMs = 0;
@@ -1410,7 +1945,7 @@ async function meterStream(input: {
       }
     }
 
-    await persistDetailedUsage({ caller, env, config, detailed, now });
+    await persistDetailedUsage({ caller, env, config, detailed, now, upstreamModel, upstreamBaseUrl });
     leaseHandled = true;
   } finally {
     if (!leaseHandled) {
@@ -1429,8 +1964,10 @@ async function meterStream(input: {
 export function handleModels(env: Env, config: ProxyConfig): Response {
   void env;
   const ids = [
-    ...config.exposedModels,
+    ...config.exposedModels.filter(id => id !== config.ultraUpstreamModelId && id !== ULTRA_MANAGED_MODEL_ALIAS),
+    ...(config.ultraUpstreamModelId ? [ULTRA_MANAGED_MODEL_ALIAS] : []),
     MANAGED_MODEL_ALIAS,
+    LITE_MANAGED_MODEL_ALIAS,
     FREE_MANAGED_MODEL_ID,
     FREE_MANAGED_MODEL_ALIAS,
   ].filter((id, index, all) => id !== "" && all.indexOf(id) === index);
@@ -1445,12 +1982,17 @@ export function handleModels(env: Env, config: ProxyConfig): Response {
   });
 }
 
+/** Timeout for proxied calls to `gestu-image-gen` (above image-gen's 80s upstream timeout, inside KMP 90s tool timeout). */
+const IMAGE_GEN_FETCH_TIMEOUT_MS = 85_000;
+
 /**
  * `POST /v1/images/generations` — Pro-only managed image generation proxy.
  *
- * Authenticates the caller's Pro virtual key (`gsk_...`), refuses Free-tier keys (`403`), enforces
- * per-minute (`10/min`) and monthly (`200/mo`) image caps, and forwards the request server-to-server
- * to `gestu-image-gen` using `IMAGE_GEN_API_KEY` so no shared secret ever ships in the client APK.
+ * Authenticates the caller's Pro virtual key (`gsk_...`), refuses Free/Lite-tier keys (`403`),
+ * enforces per-minute (`10/min` via `PRO_IMAGE_RATE_LIMITER`, 0 KV writes) and monthly (`200/mo`
+ * + shared `$10` soft / `$15` hard spend cap via `LicenceMeter` DO) limits, respects
+ * `caller.exempt`, forwards `X-Gestu-Quota-Mode`, and strips all `X-Internal-*` headers before
+ * replying.
  */
 export async function handleImageGenerations(
   request: Request,
@@ -1461,7 +2003,7 @@ export async function handleImageGenerations(
   const caller = await authorizeProxyRequest({ request, env, config, now, acquireLease: false });
   if (caller instanceof Response) return caller;
 
-  if (caller.tier === PLAN_FREE) {
+  if (caller.tier !== PLAN_PRO) {
     return subscriptionInactiveResponse(
       DENIAL.EXPIRED,
       "Managed image generation is a Gestu Pro feature. Upgrade to Gestu Pro or add your own image API key in Settings.",
@@ -1481,32 +2023,69 @@ export async function handleImageGenerations(
   }
 
   const meterId = caller.record.licenceId ?? caller.record.meterId ?? caller.record.keyId;
-  const minuteLimit = await consumeFreeRateLimit({
-    env,
-    scope: "pro-image-minute",
-    identity: meterId,
-    max: PRO_IMAGE_RATE_LIMIT_PER_MINUTE,
-    windowMs: 60_000,
-    now,
-    useBinding: false,
-  });
-  if (!minuteLimit.allowed) {
-    return rateLimitedResponse(caller.quota, minuteLimit.retryAfterSeconds);
-  }
-
+  const useLicenceMeter = Boolean(caller.record.licenceId && hasLiveLicenceMeter(env));
   const periodId = periodIdFor(now);
   const imageQuotaKey = `quota:images:${meterId}:${periodId}`;
-  const rawUsed = await env.PRO_KV.get(imageQuotaKey);
-  const usedImages = rawUsed === null ? 0 : Math.max(0, Math.floor(Number(rawUsed) || 0));
-  if (usedImages >= PRO_MONTHLY_IMAGE_LIMIT) {
-    return quotaExceededResponse(
-      caller.quota,
-      {},
-      `Gestu Pro monthly image allowance (${PRO_MONTHLY_IMAGE_LIMIT} images) for ${periodId} is reached. Resets on the 1st.`,
+
+  let usedImages = 0;
+  if (!caller.exempt) {
+    const minuteLimit = await consumeFreeRateLimit({
+      env,
+      scope: "pro-image-minute",
+      identity: meterId,
+      max: PRO_IMAGE_RATE_LIMIT_PER_MINUTE,
+      windowMs: 60_000,
+      now,
+      // Consult PRO_IMAGE_RATE_LIMITER when bound (0 KV writes); never borrow FREE_RATE_LIMITER.
+      useBinding: false,
+      binding: readProImageRateLimiter(env),
+    });
+    if (!minuteLimit.allowed) {
+      return rateLimitedResponse(caller.quota, minuteLimit.retryAfterSeconds);
+    }
+
+    if (useLicenceMeter) {
+      usedImages = Math.max(0, Math.floor(caller.imageCount ?? 0));
+    } else {
+      const rawUsed = await env.PRO_KV.get(imageQuotaKey);
+      usedImages = rawUsed === null ? 0 : Math.max(0, Math.floor(Number(rawUsed) || 0));
+    }
+
+    if (usedImages >= PRO_MONTHLY_IMAGE_LIMIT) {
+      return quotaExceededResponse(
+        caller.quota,
+        {
+          "X-Gestu-Image-Quota-Used": String(usedImages),
+          "X-Gestu-Image-Quota-Limit": String(PRO_MONTHLY_IMAGE_LIMIT),
+        },
+        `Gestu Pro monthly image allowance (${PRO_MONTHLY_IMAGE_LIMIT} images) for ${periodId} is reached. Resets on the 1st.`,
+      );
+    }
+  }
+
+  const declaredContentLength = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declaredContentLength) && declaredContentLength > MAX_IMAGE_REQUEST_BODY_BYTES) {
+    return jsonProxyError(
+      413,
+      "invalid_request_error",
+      "request_too_large",
+      `Request body exceeds maximum size of ${MAX_IMAGE_REQUEST_BODY_BYTES} bytes.`,
+      proxyHeaders(caller.quota),
     );
   }
 
   const rawBody = await request.text();
+  const bodyBytes = new TextEncoder().encode(rawBody).byteLength;
+  if (bodyBytes > MAX_IMAGE_REQUEST_BODY_BYTES) {
+    return jsonProxyError(
+      413,
+      "invalid_request_error",
+      "request_too_large",
+      `Request body exceeds maximum size of ${MAX_IMAGE_REQUEST_BODY_BYTES} bytes.`,
+      proxyHeaders(caller.quota),
+    );
+  }
+
   let parsed: Record<string, unknown>;
   try {
     const json = JSON.parse(rawBody) as unknown;
@@ -1522,7 +2101,10 @@ export async function handleImageGenerations(
     );
   }
 
-  const prompt = typeof parsed["prompt"] === "string" ? parsed["prompt"].trim() : "";
+  const prompt =
+    typeof parsed["prompt"] === "string"
+      ? parsed["prompt"].replace(/[\u200B-\u200D\u2060\uFEFF]/g, "").trim()
+      : "";
   if (prompt === "") {
     return jsonProxyError(
       400,
@@ -1530,22 +2112,89 @@ export async function handleImageGenerations(
       "invalid_request_error",
       "Prompt is required.",
       proxyHeaders(caller.quota),
+      "prompt",
     );
   }
+  if (prompt.length > MAX_IMAGE_PROMPT_LENGTH) {
+    return jsonProxyError(
+      400,
+      "invalid_request_error",
+      "invalid_request_error",
+      `Prompt exceeds maximum length of ${MAX_IMAGE_PROMPT_LENGTH} characters.`,
+      proxyHeaders(caller.quota),
+      "prompt",
+    );
+  }
+
+  if (parsed["n"] !== undefined && parsed["n"] !== null) {
+    const nVal = Number(parsed["n"]);
+    if (!Number.isInteger(nVal) || nVal !== 1) {
+      return jsonProxyError(
+        400,
+        "invalid_request_error",
+        "invalid_request_error",
+        "Only n = 1 is supported on the managed image route.",
+        proxyHeaders(caller.quota),
+        "n",
+      );
+    }
+  }
+
+  if (typeof parsed["response_format"] === "string") {
+    const rf = parsed["response_format"].trim().toLowerCase();
+    if (rf !== "" && rf !== "b64_json" && rf !== "binary") {
+      return jsonProxyError(
+        400,
+        "invalid_request_error",
+        "invalid_request_error",
+        "Only b64_json or binary response formats are supported.",
+        proxyHeaders(caller.quota),
+        "response_format",
+      );
+    }
+  }
+
+  const outboundBody: Record<string, unknown> = {
+    ...parsed,
+    prompt,
+    n: 1,
+  };
 
   const baseUrl = (config.imageGenBaseUrl || DEFAULT_IMAGE_GEN_BASE_URL).replace(/\/+$/, "");
   let upstream: Response;
   try {
-    upstream = await fetch(`${baseUrl}/`, {
+    const imageHeaders: Record<string, string> = {
+      authorization: `Bearer ${readImageGenApiKey(env)}`,
+      "content-type": "application/json",
+      [HEADER_QUOTA_MODE]: caller.exempt ? "normal" : caller.mode,
+    };
+    // The image worker rate-limits per client address; pass the caller's, not the proxy's.
+    const callerIp = request.headers.get("CF-Connecting-IP");
+    if (callerIp) imageHeaders["x-forwarded-for"] = callerIp;
+    const imageInit: RequestInit = {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${readImageGenApiKey(env)}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(parsed),
-    });
+      headers: imageHeaders,
+      body: JSON.stringify(outboundBody),
+      signal: AbortSignal.timeout(IMAGE_GEN_FETCH_TIMEOUT_MS),
+    };
+    // Same-zone Worker-to-Worker calls must use the service binding; the public route answers 522.
+    upstream = env.IMAGE_GEN
+      ? await env.IMAGE_GEN.fetch(new Request(`${baseUrl}/`, imageInit))
+      : await fetch(`${baseUrl}/`, imageInit);
   } catch (err) {
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === "TimeoutError" || err.name === "AbortError" || /timeout|aborted/i.test(err.message));
     console.error(`proxy: image-gen fetch failed (${err instanceof Error ? err.name : "unknown"})`);
+    if (isTimeout) {
+      return jsonProxyError(
+        504,
+        "gestu_upstream_timeout",
+        "upstream_timeout",
+        "Image generation timed out. Please try again shortly.",
+        proxyHeaders(caller.quota),
+      );
+    }
     return jsonProxyError(
       502,
       "gestu_upstream_unreachable",
@@ -1556,16 +2205,108 @@ export async function handleImageGenerations(
   }
 
   if (!upstream.ok) {
+    if (upstream.status === 400) {
+      let isModeration = false;
+      try {
+        const errJson = (await upstream.json()) as { error?: { code?: unknown; type?: unknown } };
+        if (errJson?.error?.code === "content_policy_violation") {
+          isModeration = true;
+        }
+      } catch {
+        // Non-JSON 400 falls through to generic sanitized 400 below.
+      }
+      if (isModeration) {
+        return jsonProxyError(
+          400,
+          "invalid_request_error",
+          "content_policy_violation",
+          "This image prompt could not be generated under safety guidelines. Try rephrasing your prompt.",
+          proxyHeaders(caller.quota),
+          "prompt",
+        );
+      }
+    }
+    if (upstream.status === 504) {
+      return jsonProxyError(
+        504,
+        "gestu_upstream_timeout",
+        "upstream_timeout",
+        "Image generation timed out. Please try again shortly.",
+        proxyHeaders(caller.quota),
+      );
+    }
     return sanitizedUpstreamFailure(upstream.status, caller);
   }
 
-  await env.PRO_KV.put(imageQuotaKey, String(usedImages + 1));
+  // Read internal metering headers BEFORE stripping them from the client response.
+  const rawImagesHeader = upstream.headers.get("X-Internal-Images-Count");
+  const parsedImagesCount = rawImagesHeader !== null ? Number.parseInt(rawImagesHeader, 10) : NaN;
+  const imagesCount =
+    Number.isFinite(parsedImagesCount) && parsedImagesCount > 0 ? Math.min(10, parsedImagesCount) : 1;
 
+  const rawCostHeader = upstream.headers.get("X-Internal-Cost-Micro-Usd");
+  const parsedCostMicroUsd =
+    rawCostHeader !== null && /^\d+$/.test(rawCostHeader.trim())
+      ? Number.parseInt(rawCostHeader.trim(), 10)
+      : NaN;
+  const costMicroUsd =
+    Number.isFinite(parsedCostMicroUsd) && parsedCostMicroUsd >= 0
+      ? parsedCostMicroUsd
+      : DEFAULT_IMAGE_COST_MICRO_USD * imagesCount;
+
+  try {
+    console.log(
+      JSON.stringify({
+        evt: "image.usage",
+        at: new Date(now).toISOString(),
+        meter: shortId(meterId),
+        tier: caller.tier,
+        product: caller.record.productId ?? "",
+        images: imagesCount,
+        costMicroUsd,
+        mode: caller.mode,
+        exempt: caller.exempt,
+      }),
+    );
+  } catch {
+    // Telemetry must never fail a completed image response.
+  }
+
+  let nextUsedImages = usedImages;
+  let quotaForHeaders = caller.quota;
+  if (!caller.exempt) {
+    if (useLicenceMeter && caller.record.licenceId && hasLiveLicenceMeter(env)) {
+      const updated = await callLicenceMeter<LicenceUsageSummary>(
+        env.LICENCE_METER,
+        caller.record.licenceId,
+        "recordImageSpend",
+        {
+          periodId,
+          costMicroUsd,
+          imageCount: imagesCount,
+          now,
+        },
+      );
+      nextUsedImages = updated.imageCount;
+      quotaForHeaders = {
+        ...caller.quota,
+        usedTokens: updated.usedPpm,
+        limitTokens: updated.limitPpm,
+        mode: updated.mode,
+      };
+    } else {
+      nextUsedImages = usedImages + imagesCount;
+      await env.PRO_KV.put(imageQuotaKey, String(nextUsedImages));
+    }
+  }
+
+  // `safeUpstreamHeaders` copies ONLY `content-type`, strictly stripping `X-Internal-*` and any
+  // upstream provider headers before replying to the client.
   const headers = safeUpstreamHeaders(upstream);
-  for (const [name, value] of Object.entries(proxyHeaders(caller.quota))) {
+  for (const [name, value] of Object.entries(proxyHeaders(quotaForHeaders))) {
     headers.set(name, value);
   }
-  headers.set("X-Gestu-Image-Quota-Used", String(usedImages + 1));
+  headers.set("X-Gestu-Image-Quota-Used", String(caller.exempt ? 0 : nextUsedImages));
   headers.set("X-Gestu-Image-Quota-Limit", String(PRO_MONTHLY_IMAGE_LIMIT));
   return new Response(upstream.body, {
     status: upstream.status,

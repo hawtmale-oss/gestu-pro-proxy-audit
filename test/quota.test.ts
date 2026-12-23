@@ -21,8 +21,11 @@ import {
 import {
   addUsage,
   checkTierTokenCaps,
+  effectiveTierCapsFor,
   isExhausted,
+  isFreePermanentPeriod,
   isGrantActive,
+  isGrantActiveForTier,
   maxCompletionTokensFor,
   maxInputTokensFor,
   maxRequestTokensFor,
@@ -228,21 +231,22 @@ describe("tier resolution and per-tier monthly caps", () => {
     expect(tierForProductId("gestu_pro_licence")).toBe("pro");
     expect(tierForProductId("pro_yearly")).toBe("pro");
 
-    // There is no Lite tier: the retired three-tier ids resolve to Free, never to Pro.
-    expect(tierForProductId("gestu_lite_monthly")).toBe("free");
-    expect(tierForProductId("gestu_lite_licence")).toBe("free");
-    expect(tierForProductId("lite")).toBe("free");
+    // Gestu Lite ($4.99/mo) resolves to the Lite tier.
+    expect(tierForProductId("gestu_lite_monthly")).toBe("lite");
+    expect(tierForProductId("gestu_lite_licence")).toBe("lite");
+    expect(tierForProductId("lite")).toBe("lite");
   });
 
   it("returns the per-tier output, input, and request token limits", () => {
     expect(FREE_MONTHLY_OUTPUT_TOKENS).toBe(200_000);
     expect(monthlyOutputTokenLimitFor("free")).toBe(200_000);
-    expect(monthlyOutputTokenLimitFor("pro")).toBe(1_500_000);
+    // Lite/Pro monthly token usage is uncapped; the single-stage dollar valve governs spend.
+    expect(monthlyOutputTokenLimitFor("pro")).toBe(0);
     expect(monthlyOutputTokenLimitFor(PRODUCT_ID_FREE)).toBe(200_000);
-    expect(monthlyOutputTokenLimitFor(PRODUCT_ID_PRO)).toBe(1_500_000);
+    expect(monthlyOutputTokenLimitFor(PRODUCT_ID_PRO)).toBe(0);
 
     expect(monthlyInputTokenLimitFor("free")).toBe(FREE_MONTHLY_INPUT_TOKENS);
-    expect(monthlyInputTokenLimitFor("pro")).toBe(100_000_000);
+    expect(monthlyInputTokenLimitFor("pro")).toBe(0);
 
     expect(maxRequestTokensFor("free")).toBe(FREE_MAX_REQUEST_TOKENS);
     expect(maxRequestTokensFor("pro")).toBe(PAID_MAX_REQUEST_TOKENS);
@@ -279,10 +283,11 @@ describe("tier resolution and per-tier monthly caps", () => {
     expect(freeIn.allowed).toBe(false);
     if (!freeIn.allowed) expect(freeIn.reason).toBe("input_cap_exceeded");
 
-    // Pro: 1,500,000 output / 100,000,000 input.
+    // Pro: monthly token usage uncapped (dollar valve governs); legacy token caps never block.
     expect(checkTierTokenCaps({ inputTokens: 99_999_999, outputTokens: 1_499_999 }, "pro", "2026-11").allowed).toBe(true);
-    expect(checkTierTokenCaps({ inputTokens: 1_000, outputTokens: 1_500_000 }, "pro", "2026-11").allowed).toBe(false);
-    expect(checkTierTokenCaps({ inputTokens: 100_000_000, outputTokens: 1_000 }, "pro", "2026-11").allowed).toBe(false);
+    expect(checkTierTokenCaps({ inputTokens: 1_000, outputTokens: 1_500_000 }, "pro", "2026-11").allowed).toBe(true);
+    expect(checkTierTokenCaps({ inputTokens: 100_000_000, outputTokens: 1_000 }, "pro", "2026-11").allowed).toBe(true);
+    expect(checkTierTokenCaps({ inputTokens: 500_000_000, outputTokens: 50_000_000 }, "lite", "2026-11").allowed).toBe(true);
 
     // A message a customer reads never names the upstream provider.
     const refusal = checkTierTokenCaps({ inputTokens: 1_000, outputTokens: 200_000 }, "free", "2026-11");
@@ -291,6 +296,72 @@ describe("tier resolution and per-tier monthly caps", () => {
       expect(refusal.message.toLowerCase()).not.toContain("deepseek");
       expect(refusal.message.toLowerCase()).not.toContain("gemini");
     }
+  });
+
+  it("resolves permanent-Free caps: thinking_low at the token thresholds from 2026-12, legacy caps before", () => {
+    // Mirrors the LicenceMeter DO degrade test for the KV path.
+    expect(isFreePermanentPeriod("2026-11")).toBe(false);
+    expect(isFreePermanentPeriod("2026-12")).toBe(true);
+    expect(isFreePermanentPeriod("2027-01")).toBe(true);
+    expect(isFreePermanentPeriod("2027-02")).toBe(true);
+
+    // Post-grace, under both thresholds: normal mode, thresholds reported as the limits.
+    const under = effectiveTierCapsFor(
+      { inputTokens: 1_499_999, outputTokens: 499_999 },
+      PRODUCT_ID_FREE,
+      "2027-01",
+    );
+    expect(under).toEqual({
+      permanentFree: true,
+      inputLimit: 1_500_000,
+      outputLimit: 500_000,
+      mode: "normal",
+    });
+
+    // Post-grace, at either threshold: thinking_low (never a hard stop — callers skip the
+    // legacy caps entirely when `permanentFree` is set).
+    expect(
+      effectiveTierCapsFor({ inputTokens: 1_500_000, outputTokens: 0 }, PRODUCT_ID_FREE, "2027-01").mode,
+    ).toBe("thinking_low");
+    expect(
+      effectiveTierCapsFor({ inputTokens: 0, outputTokens: 500_000 }, PRODUCT_ID_FREE, "2027-03").mode,
+    ).toBe("thinking_low");
+
+    // Pre-grace (November 2026): legacy hard-cap limits and normal mode, even past the degrade thresholds.
+    const legacy = effectiveTierCapsFor(
+      { inputTokens: 1_500_000, outputTokens: 500_000 },
+      PRODUCT_ID_FREE,
+      "2026-11",
+    );
+    expect(legacy).toEqual({
+      permanentFree: false,
+      inputLimit: FREE_MONTHLY_INPUT_TOKENS,
+      outputLimit: FREE_MONTHLY_OUTPUT_TOKENS,
+      mode: "normal",
+    });
+
+    // Non-Free tiers are untouched post-grace.
+    const pro = effectiveTierCapsFor({ inputTokens: 5_000_000, outputTokens: 5_000_000 }, PRODUCT_ID_PRO, "2027-01");
+    expect(pro.permanentFree).toBe(false);
+    expect(pro.mode).toBe("normal");
+    expect(pro.outputLimit).toBe(0);
+  });
+
+  it("ignores a Free key's stored trial expiry post-grace but still refuses revoked grants", () => {
+    const trialExpired = Date.UTC(2026, 10, 22); // a 7-day trial started 2026-11-15
+    const now2027 = Date.UTC(2027, 0, 15, 12, 0, 0);
+    const now2026 = Date.UTC(2026, 10, 30, 12, 0, 0); // November 2026: pre-permanent-Free, after the trial ended
+
+    // Pre-grace: the stored 7-day expiry still ends the grant.
+    expect(isGrantActiveForTier(STATUS.ACTIVE, trialExpired, now2026, PRODUCT_ID_FREE)).toBe(false);
+    // Post-grace: the same stored expiry is inapplicable — the key is permanent.
+    expect(isGrantActiveForTier(STATUS.ACTIVE, trialExpired, now2027, PRODUCT_ID_FREE)).toBe(true);
+    expect(isGrantActiveForTier(STATUS.GRACE, trialExpired, now2027, PRODUCT_ID_FREE)).toBe(true);
+    // A revoked status is a state, not a limit: still refused post-grace.
+    expect(isGrantActiveForTier(STATUS.REVOKED, trialExpired, now2027, PRODUCT_ID_FREE)).toBe(false);
+    expect(isGrantActiveForTier(STATUS.ON_HOLD, trialExpired, now2027, PRODUCT_ID_FREE)).toBe(false);
+    // Non-Free grants keep honouring their paid-period expiry post-grace.
+    expect(isGrantActiveForTier(STATUS.ACTIVE, trialExpired, now2027, PRODUCT_ID_PRO)).toBe(false);
   });
 
   it("tracks split input and output token usage concurrently in KV", async () => {

@@ -26,47 +26,73 @@ pattern = "pro.gestu.ca/*"
 zone_name = "gestu.ca"
 
 [vars]
-# ---- Plans & quotas (LOCKED 2-tier: Free $0 / Pro $14.99/mo) --------------------------------
+# ---- Plans & quotas (Free / Lite / Pro: dollar valves in src/cost.ts govern monthly spend) ----
 GESTU_PRODUCT_ID = "gestu_pro_monthly"
 GESTU_BASE_PLAN_ID = "gestu-pro-monthly"
 # Pro combined monthly ceiling = 1,500,000 output + 100,000,000 input tokens (split caps live in
 # src/constants.ts and are the product promise; this is the KV backstop).
 GESTU_MONTHLY_TOKEN_LIMIT = "101500000"
-# Monthly soft cap in micro-USD for licence-backed Pro keys ($10.00 = 10,000,000 µUSD; hard stop at
-# 150% = $15.00). Sits well below the $14.99 Pro list price so a runaway month cannot erase the
-# subscription margin while it backs up the locked 1.5M-output / 100M-input token caps.
-GESTU_MONTHLY_CAP_MICRO_USD = "10000000"
+# Pro provisioning default. The configured overflow route keeps chat open after the switch.
+GESTU_MONTHLY_CAP_MICRO_USD = "5000000"
 # Price table in USD per 1M tokens (= µUSD per single token), used for µUSD metering of
-# licence-backed keys. DeepSeek Direct `deepseek-flash` (2026-10): off-peak $0.003 cache-hit /
-# $0.15 cache-miss / $0.60 output, peak double. Azure AI Foundry `DeepSeek-V4.1-Flash-1017`
-# (GlobalStandard flat): $0.03 cache-hit / $0.30 cache-miss / $1.20 output.
-GESTU_PRICE_TABLE = '{"default":{"offPeak":{"cacheHit":0.003,"cacheMiss":0.15,"output":0.60},"peak":{"cacheHit":0.006,"cacheMiss":0.30,"output":1.20}},"DeepSeek-V4.1-Flash-1017":{"cacheHit":0.03,"cacheMiss":0.30,"output":1.20}}'
+# licence-backed keys. DeepSeek Direct `deepseek-flash`: off-peak $0.003/$0.15/$0.60, peak double.
+# Azure AI Foundry `muse-ember-1.1`: $0.002 cache-hit / $0.07 cache-miss / $0.35 output.
+# Azure AI Foundry `DeepSeek-V4.1-Flash-1017` (retired): $0.006 cache-hit / $0.30 cache-miss / $1.20 output.
+# Azure AI Foundry `gpt-6.2-sol`: $0.10 cache-hit / $2.50 cache-miss (billed as cache write) / $10.00 output.
+# Astra Global Standard USD/1M, verified 2026-12-20 via prices.azure.com. cacheMiss excludes writes.
+# Cached rates checked 2026-12-22 against Azure AI Foundry pricing.
+GESTU_PRICE_TABLE = '{"default":{"offPeak":{"cacheHit":0.003,"cacheMiss":0.15,"output":0.60},"peak":{"cacheHit":0.006,"cacheMiss":0.30,"output":1.20}},"muse-ember-1.1":{"cacheHit":0.002,"cacheMiss":0.07,"output":0.35},"DeepSeek-V4.1-Flash-1017":{"cacheHit":0.006,"cacheMiss":0.30,"output":1.20},"gpt-6.2-sol":{"cacheHit":0.10,"cacheMiss":2.50,"output":10.00},"gpt-6.2-sol-Pro":{"cacheHit":0.10,"cacheMiss":2.50,"output":10.00},"gpt-6.3-astra-1":{"cacheHit":0.4,"cacheMiss":8,"cacheWrite":10,"cacheWrite12h":20,"output":40,"longContextAbove":272000,"longContext":{"cacheHit":0.8,"cacheMiss":16,"cacheWrite":20,"cacheWrite12h":40,"output":60}}}'
 GESTU_ALLOWED_PACKAGE_NAMES = "com.assistant.gestu,app.gestu.assistant,app.gestu.assistant.foss,app.gestu.assistant.windows,com.gestu.app,ca.gestu.app"
 
-# ---- Pro upstream (internal only; never advertised) ------------------------------------------
-# DeepSeek Direct API, OpenAI-compatible. The Worker appends /chat/completions and authenticates
-# with the UPSTREAM_API_KEY secret (legacy name: DEEPSEEK_API_KEY).
-UPSTREAM_BASE_URL = "https://api.deepseek.com/v1"
-UPSTREAM_MODEL_ID = "deepseek-flash"
+# ---- Pro & Ultra upstreams (internal only; never advertised) ---------------------------------
+# Primary Pro model: Azure AI Foundry deployment `gpt-6.2-sol-Pro` (maximum high reasoning, $5/mo).
+# Primary Ultra model: `gpt-6.3-astra-1` (adjustable up to high, $0–$8) -> `gpt-6.2-sol-Pro` (high, $8–$11)
+# -> `muse-ember-1.1` (max, $11+). src/responses-adapter.ts appends `/responses` for GPT models.
+UPSTREAM_BASE_URL = "https://<REDACTED_UPSTREAM_HOST>/openai/v1"
+UPSTREAM_MODEL_ID = "gpt-6.2-sol-Pro"
+PRO_UPSTREAM_KEY_SOURCE = "free"
+# Gestu Ultra ($14.99 USD/month or $149.99/year). An empty deployment name disables Ultra.
+ULTRA_UPSTREAM_MODEL_ID = "gpt-6.3-astra-1"
+# Ultra stage-2 overflow ($8 -> $11 frontier spend): GPT-6.2 Sol at High effort before Muse Ember.
+ULTRA_MID_OVERFLOW_MODEL_ID = "gpt-6.2-sol-Pro"
+ULTRA_MID_OVERFLOW_THRESHOLD_MICRO_USD = "8000000"
 # Optional secondary managed host: configuration only, never a fallback to the default upstream.
 UPSTREAM_FALLBACK_BASE_URL = ""
 UPSTREAM_FALLBACK_MODEL_ID = ""
+# Pro (after $5) and Ultra (after $11) continue on Muse Ember 1.1 at Max effort,
+# as well as for background work and during outages. Pro also uses it for prompts over 200K.
+PRO_OVERFLOW_UPSTREAM_BASE_URL = "https://<REDACTED_UPSTREAM_HOST>/openai/v1"
+PRO_OVERFLOW_UPSTREAM_MODEL_ID = "muse-ember-1.1"
+PRO_OVERFLOW_THRESHOLD_MICRO_USD = "5000000"
+ULTRA_OVERFLOW_THRESHOLD_MICRO_USD = "11000000"
 
 # ---- Free trial & emergency abuse guardrail ---------------------------------------------------
-# Normal Free trial users are governed by per-user trial limits (7-day window or $0.50 cap in
-# LicenceMeter) — NOT by a low global kill switch — so 200-350 daily testers never lock out new
-# signups. The emergency daily cap below is strictly a high abuse guardrail against distributed
-# bot-farm attacks (default $500/day; set to "0" or "off" to disable).
+# Free uses Low after 1.5M input or 500K output tokens, with a separate $1 monthly limit.
+# The trial duration applies only to historical periods before December 2026.
 GESTU_FREE_TRIAL_DAYS = "7"
-GESTU_FREE_EMERGENCY_DAILY_CAP_USD = "500"
+GESTU_FREE_EMERGENCY_DAILY_CAP_USD = "10"
 
 # ---- Free upstream (internal only) -----------------------------------------------------------
-# Azure AI Foundry Serverless API (`DeepSeek-V4.1-Flash-1017`). Authenticates with
+# Azure AI Foundry Serverless API (`muse-ember-1.1`). Authenticates with
 # `DEEPSEEK_FREE_API_KEY` secret (never committed).
 FREE_UPSTREAM_BASE_URL = "https://<REDACTED_UPSTREAM_HOST>/openai/v1"
-FREE_UPSTREAM_MODEL_ID = "DeepSeek-V4.1-Flash-1017"
+FREE_UPSTREAM_MODEL_ID = "muse-ember-1.1"
+# New Free device taste of the flagship model (`UPSTREAM_MODEL_ID`): 12 hours or $1.00 bonus
+# budget (tracked separately from Free's $1/mo everyday cap), then seamlessly uses Muse Ember 1.1.
+# Set either value to "0" to disable.
+FREE_TASTE_WINDOW_HOURS = "12"
+FREE_TASTE_CAP_MICRO_USD = "1000000"
 
-GESTU_EXPOSED_MODELS = "gestu-pro-flash"
+# ---- Live website phone preview (POST /v1/demo/chat) -----------------------------------------
+# Streams Muse Ember 1.1 at Max reasoning across gestu.ca with atomic DO turn & daily caps.
+DEMO_UPSTREAM_BASE_URL = "https://<REDACTED_UPSTREAM_HOST>/openai/v1"
+DEMO_UPSTREAM_MODEL_ID = "muse-ember-1.1"
+DEMO_REASONING_EFFORT = "max"
+DEMO_MAX_TOKENS = "2048"
+DEMO_TURNS_PER_IP = "15"
+DEMO_DAILY_GLOBAL_LIMIT = "5000"
+
+GESTU_EXPOSED_MODELS = "gestu-pro-flash,gestu-lite-flash"
 GESTU_DEVICE_LIMIT = "2"
 # Both managed tiers are served from api.gestu.ca (ProCatalog.ACCOUNT_BASE_URL / MANAGED_PROXY_BASE_URL).
 GESTU_PUBLIC_BASE_URL = "https://api.gestu.ca"
@@ -74,6 +100,18 @@ GESTU_ALLOWED_ORIGINS = ""
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_PLAY_API_BASE = "https://androidpublisher.googleapis.com/androidpublisher/v3"
 RTDN_AUDIENCE = "https://api.gestu.ca/api/rtdn"
+
+# ---- App version gate (src/app-version.ts) ---------------------------------------------------
+# Requests whose User-Agent is `Gestu/<version>` below the minimum (or listed as retired) get 426 on
+# every route except /health and /api/app-version. Callers without a Gestu agent are never gated.
+# Set GESTU_APP_MIN_VERSION = "" to switch the gate off.
+GESTU_APP_MIN_VERSION = "2.6.0"
+GESTU_APP_LATEST_VERSION = "3.2.5"
+# The 2026-11-11 build shipped as 2.23.0 (versionCode 33) and sorts above every later release.
+# Remove it from this list before a real 2.23 ships.
+GESTU_APP_RETIRED_VERSIONS = "2.23.0"
+# gestu.ca/download redirects to dl.gestu.ca/gestu-foss-latest.apk; short enough to type.
+GESTU_APP_DOWNLOAD_URL = "https://gestu.ca/download"
 
 [[kv_namespaces]]
 binding = "PRO_KV"
@@ -84,16 +122,17 @@ preview_id = "<REDACTED_KV_PREVIEW_ID>"
 # the LicenceMeter spend cap and the monthly token allowance, both charged per request, so a burst
 # can exhaust an allowance sooner but cannot exceed it.
 #
-# These bindings are why the route no longer writes a KV counter per request: the free plan allows
-# ~1,000 KV writes/day, which at four writes per metered request is only ~250 requests — the limiter
-# was exhausting its own quota and then failing closed.
+# These bindings keep per-request rate-limit counters off KV. Production runs on Workers Paid
+# ($5/mo: 1M KV writes/mo, 10M reads/mo included), and this design originally eliminated the
+# Workers Free 1,000 KV writes/day cliff while keeping paid KV volume well inside the included tier.
 #
 # A binding accepts a period of only 10 or 60 seconds and carries exactly one limit, which is why
 # there is one binding per ceiling rather than one shared namespace. The KV counters in src/free.ts
 # remain as the fallback (and for the day windows a binding cannot express); they are skipped
 # whenever the matching binding answers, so keep these in sync with src/constants.ts:
-#   FREE_RATE_LIMITER     FREE_CHAT_RATE_LIMIT     100/60 s
-#   FREE_IP_RATE_LIMITER  FREE_IP_CHAT_RATE_LIMIT  200/60 s
+#   FREE_RATE_LIMITER       FREE_CHAT_RATE_LIMIT               100/60 s
+#   FREE_IP_RATE_LIMITER    FREE_IP_CHAT_RATE_LIMIT            200/60 s
+#   PRO_IMAGE_RATE_LIMITER  PRO_IMAGE_RATE_LIMIT_PER_MINUTE     10/60 s
 [[ratelimits]]
 name = "FREE_RATE_LIMITER"
 namespace_id = "1001"
@@ -104,13 +143,24 @@ name = "FREE_IP_RATE_LIMITER"
 namespace_id = "1002"
 simple = { limit = 200, period = 60 }
 
+[[ratelimits]]
+name = "PRO_IMAGE_RATE_LIMITER"
+namespace_id = "1003"
+simple = { limit = 10, period = 60 }
+
+[[services]]
+# Pro image generation. A Worker cannot reach images.gestu.ca (another Worker on this zone) through
+# its public route: the subrequest skips the route and hits the empty origin (522).
+binding = "IMAGE_GEN"
+service = "gestu-image-gen"
+
 [[durable_objects.bindings]]
 name = "LICENCE_METER"
 class_name = "LicenceMeter"
 
 [[durable_objects.bindings]]
-# One object per (scope, identity) holding a day counter. The day windows are the last thing on the
-# Free path that had to write KV, and KV writes are the account's scarce resource on the free plan.
+# One object per (scope, identity) holding a day counter. Moves daily rate windows off KV writes
+# (originally for the Workers Free daily cap; now keeps Workers Paid $5/mo KV volume minimal).
 name = "ACCESS_METER"
 class_name = "AccessMeter"
 
@@ -127,10 +177,10 @@ crons = ["17 4 * * *"]
 
 [observability]
 enabled = true
-# Only a sample of requests is retained. The exact per-user counters are in KV and the
-# LicenceMeter Durable Object; logs are for failures and the `chat.usage` forensic line, not for
-# reconciling spend. Raising this multiplies log volume on every completion.
-head_sampling_rate = 0.1
+# 100% sampling during early launch so every individual request log line (`chat.usage`,
+# `image.usage`, failures, and demo hits) is captured. Exact per-user counters remain in KV and
+# the LicenceMeter Durable Object; lower back to 0.1 once traffic scales.
+head_sampling_rate = 1
 
 # ---- Operator usage reporting ----------------------------------------------------------------
 # `GET /admin/usage?period=YYYY-MM[&format=json|csv]` (src/admin-usage.ts).
@@ -139,12 +189,14 @@ head_sampling_rate = 0.1
 # It is intentionally a different credential from entitlement-service's ADMIN_SECRET: this one can
 # only read counters, never issue or revoke a licence.
 #
-# Optional per-request Analytics Engine dataset. Uncomment and deploy to receive one data point per
-# metered completion (blobs: tier, productId, licenceId; doubles: prompt, completion, total, ts).
+# Per-request Analytics Engine dataset: receives one non-blocking data point per completion:
+#   indexes: [meterId (truncated to 96 bytes)]
+#   blobs:   [tier, productId, licenceId, meterId, exemptFlag ("standard" | "exempt"), upstreamModel]
+#   doubles: [promptTokens, completionTokens, totalTokens, tsMs, cacheHitTokens, cacheMissTokens, cacheWriteTokens, cacheWrite12hTokens]
 # Leaving it out changes nothing: the Worker skips the write when the binding is absent.
-# [[analytics_engine_datasets]]
-# binding = "USAGE_ANALYTICS"
-# dataset = "gestu_usage"
+[[analytics_engine_datasets]]
+binding = "USAGE_ANALYTICS"
+dataset = "gestu_usage"
 #
 # ---- PII-free server-side funnel counters (D1) -----------------------------------------------
 # Stores only 4 daily UTC aggregate integers (`trial_started`, `trial_cap_hit`, `pro_activated`,

@@ -52,7 +52,7 @@ import { DEFAULT_FREE_MONTHLY_CAP_MICRO_USD } from "./cost";
 import { recordFunnelEvent } from "./funnel";
 import { callLicenceMeter, hasLiveLicenceMeter } from "./licence-meter";
 import type { LicenceUsageSummary } from "./licence-meter";
-import { periodRenewsAt, readTierUsage } from "./quota";
+import { effectiveTierCapsFor, periodRenewsAt, readTierUsage } from "./quota";
 import type { ProvisionResponse } from "./provision";
 import { markSupersededKeyDead } from "./provision";
 import { badRequest, jsonResponse } from "./responses";
@@ -60,9 +60,9 @@ import {
   getKeyRecord,
   newKeyRecord,
   putKeyRecord,
-  rememberActiveKey,
   revokeKey,
   shortId,
+  updateActiveKeys,
 } from "./store";
 import type { KeyRecord } from "./store";
 
@@ -168,8 +168,13 @@ async function readFreeIpDevices(env: Env, key: string): Promise<FreeIpDevice[]>
  * deleted so a later reinstall of that device is treated as a new device (and evicts the next
  * oldest), rather than resurrecting the dead key.
  */
-async function evictFreeDevice(env: Env, entry: FreeIpDevice, now: number): Promise<void> {
-  await revokeKey(env.PRO_KV, entry.keyId, STATUS.REVOKED, now);
+async function evictFreeDevice(
+  env: Env,
+  entry: FreeIpDevice,
+  now: number,
+  opts?: { skipIndexUpdate?: boolean },
+): Promise<void> {
+  await revokeKey(env.PRO_KV, entry.keyId, STATUS.REVOKED, now, opts);
   const indexKey = freeDeviceIndexKey(entry.deviceHash);
   if ((await env.PRO_KV.get(indexKey)) === entry.keyId) {
     await env.PRO_KV.delete(indexKey);
@@ -217,6 +222,7 @@ export async function retireFreeDeviceOnProUpgrade(
   env: Env,
   deviceId: string,
   now: number,
+  opts?: { skipIndexUpdate?: boolean },
 ): Promise<{ retiredFreeKeyId: string | null; freeMeterId: string | null }> {
   const normalized = deviceId.trim();
   if (normalized === "") return { retiredFreeKeyId: null, freeMeterId: null };
@@ -230,7 +236,7 @@ export async function retireFreeDeviceOnProUpgrade(
     return { retiredFreeKeyId: null, freeMeterId: null };
   }
 
-  await revokeKey(env.PRO_KV, existing.keyId, STATUS.REVOKED, now);
+  await revokeKey(env.PRO_KV, existing.keyId, STATUS.REVOKED, now, opts);
   if ((await env.PRO_KV.get(indexKey)) === existing.keyId) {
     await env.PRO_KV.delete(indexKey);
   }
@@ -325,12 +331,15 @@ export async function consumeFreeRateLimit(input: {
     // the free plan is the resource the whole product is bounded by.
     try {
       const id = input.dayMeter.idFromName(`${scope}:${identity}`);
-      const res = await input.dayMeter.get(id).fetch("https://access-meter/hit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ windowMs, max, now }),
-      });
-      const outcome = (await res.json()) as { allowed: boolean; retryAfterSeconds: number };
+      // RPC, not fetch(): AccessMeter exposes `hitDay` as a method and has no fetch handler, so a
+      // stub.fetch() call throws and the day window fails closed for every Free request.
+      const stub = input.dayMeter.get(id) as unknown as {
+        hitDay(arg: { windowMs: number; max: number; now: number }): Promise<{
+          allowed: boolean;
+          retryAfterSeconds: number;
+        }>;
+      };
+      const outcome = await stub.hitDay({ windowMs, max, now });
       return outcome.allowed
         ? { allowed: true }
         : { allowed: false, retryAfterSeconds: outcome.retryAfterSeconds, scope };
@@ -437,6 +446,7 @@ export async function checkFreeProvisionRateLimit(
   now: number,
   ipIdentity?: string,
 ): Promise<FreeRateDecision> {
+  const dayMeter = readAccessMeter(env);
   const perDevice = await consumeFreeRateLimit({
     env,
     scope: "free-provision",
@@ -444,6 +454,7 @@ export async function checkFreeProvisionRateLimit(
     max: FREE_PROVISION_RATE_LIMIT,
     windowMs: FREE_PROVISION_RATE_WINDOW_MS,
     now,
+    dayMeter,
   });
   if (!perDevice.allowed || !ipIdentity) return perDevice;
   return consumeFreeRateLimit({
@@ -453,6 +464,7 @@ export async function checkFreeProvisionRateLimit(
     max: FREE_IP_PROVISION_RATE_LIMIT,
     windowMs: FREE_PROVISION_RATE_WINDOW_MS,
     now,
+    dayMeter,
   });
 }
 
@@ -610,6 +622,7 @@ export async function handleProvisionFreeToken(
       windowMs: FREE_PROVISION_RATE_WINDOW_MS,
       now,
       useBinding: false,
+      dayMeter: readAccessMeter(env),
     });
     if (!dcLimit.allowed) {
       return jsonResponse(
@@ -650,11 +663,15 @@ export async function handleProvisionFreeToken(
   const devicesKey = ipIdentity === "" ? "" : freeIpDevicesKey(ipIdentity, periodIdFor(now));
   const devices = devicesKey === "" ? [] : await readFreeIpDevices(env, devicesKey);
   const existingActive = existing !== null && existing.status !== STATUS.REVOKED;
+  const evictedKeyIds: string[] = [];
   if (!exempt && !existingActive && devicesKey !== "") {
     const allowed = freeNewDevicesPerIpMonth(env);
     while (devices.length >= allowed) {
       const evicted = devices.shift();
-      if (evicted) await evictFreeDevice(env, evicted, now);
+      if (evicted) {
+        evictedKeyIds.push(evicted.keyId);
+        await evictFreeDevice(env, evicted, now, { skipIndexUpdate: true });
+      }
     }
   }
 
@@ -663,15 +680,14 @@ export async function handleProvisionFreeToken(
   const keyId = await sha256Hex(virtualKey);
 
   // Per-user 7-day trial window: persisted once per device hash so a reinstall rotates the secret
-  // without ever resetting the 7-day trial clock.
+  // without ever resetting the 7-day trial clock. The stored expiry governs pre-2027-01 periods
+  // only; from 2027-01 Free is permanent and enforcement ignores it (see `quota.ts`), so existing
+  // trial keys keep working with no data migration.
   const trialKey = freeTrialStartKey(deviceHash);
   const storedTrialStartRaw = await env.PRO_KV.get(trialKey);
   const parsedTrialStart = storedTrialStartRaw !== null ? Number(storedTrialStartRaw) : NaN;
   const isNewTrial = !Number.isFinite(parsedTrialStart) || parsedTrialStart <= 0;
   const trialStartedAt = isNewTrial ? now : parsedTrialStart;
-  if (isNewTrial) {
-    await env.PRO_KV.put(trialKey, String(trialStartedAt));
-  }
   const trialExpiresAt = trialStartedAt + freeTrialWindowMs(env);
 
   const base = newKeyRecord({
@@ -680,7 +696,8 @@ export async function handleProvisionFreeToken(
     packageName: parsed.packageName,
     productId: PRODUCT_ID_FREE,
     obfuscatedAccountId: "",
-    // Per-user 7-day trial window (paired with the $0.50 per-user cost cap).
+    // Per-user 7-day trial window (paired with the $0.50 per-user cost cap) for pre-2027-01
+    // periods; permanent-Free enforcement ignores this stored value from 2027-01 on.
     expiresAt: trialExpiresAt,
     status: STATUS.ACTIVE,
     playState: "",
@@ -698,6 +715,14 @@ export async function handleProvisionFreeToken(
     ...(liveDo ? { licenceId: meterId, monthlyCapMicroUsd: DEFAULT_FREE_MONTHLY_CAP_MICRO_USD } : {}),
   };
 
+  // Permanent-Free (from 2027-01): DO rows carry no trial expiry (0 = never), matching the
+  // KV answer below; pre-grace periods keep the legacy trial stamp.
+  const doCaps = effectiveTierCapsFor(
+    { inputTokens: 0, outputTokens: 0 },
+    PRODUCT_ID_FREE,
+    periodIdFor(now),
+  );
+
   if (liveDo) {
     await callLicenceMeter(env.LICENCE_METER, meterId, "upsertDevice", {
       licenceId: meterId,
@@ -705,21 +730,33 @@ export async function handleProvisionFreeToken(
       keyId,
       status: STATUS.ACTIVE,
       plan: PRODUCT_ID_FREE,
-      periodEnd: trialExpiresAt,
-      notAfter: trialExpiresAt,
+      periodEnd: doCaps.permanentFree ? 0 : trialExpiresAt,
+      notAfter: doCaps.permanentFree ? 0 : trialExpiresAt,
       monthlyCapMicroUsd: DEFAULT_FREE_MONTHLY_CAP_MICRO_USD,
       deviceLimit: 1,
       now,
     });
   }
 
-  await putKeyRecord(env.PRO_KV, record);
-  await rememberActiveKey(env.PRO_KV, keyId);
-  await rememberActiveKey(env.PRO_KV, meterId);
-  await env.PRO_KV.put(indexKey, keyId);
+  const supersededKeyId =
+    existing !== null && existing.keyId !== keyId && existing.productId === PRODUCT_ID_FREE
+      ? existing.keyId
+      : null;
 
-  if (isNewTrial && !exempt) {
-    await recordFunnelEvent(env, "trial_started", now);
+  const kvWrites: Promise<unknown>[] = [
+    putKeyRecord(env.PRO_KV, record),
+    updateActiveKeys(env.PRO_KV, {
+      add: [keyId, meterId],
+      remove: [...evictedKeyIds, ...(supersededKeyId ? [supersededKeyId] : [])],
+    }),
+    env.PRO_KV.put(indexKey, keyId),
+  ];
+
+  if (isNewTrial) {
+    kvWrites.push(env.PRO_KV.put(trialKey, String(trialStartedAt)));
+    if (!exempt) {
+      kvWrites.push(recordFunnelEvent(env, "trial_started", now));
+    }
   }
 
   // Keep this device in the IP's ordered queue (newest last), so the next newcomer knows which
@@ -730,7 +767,7 @@ export async function handleProvisionFreeToken(
     const entry: FreeIpDevice = { deviceHash, keyId };
     if (entryIndex >= 0) devices[entryIndex] = entry;
     else devices.push(entry);
-    await env.PRO_KV.put(devicesKey, JSON.stringify(devices), { expirationTtl: 40 * 86_400 });
+    kvWrites.push(env.PRO_KV.put(devicesKey, JSON.stringify(devices), { expirationTtl: 40 * 86_400 }));
   }
 
   // The old secret is never shown again and a reinstall cannot present it, so leaving it valid
@@ -738,12 +775,17 @@ export async function handleProvisionFreeToken(
   // device's month intact. Only a Free record is ever rotated from here — the device index is
   // written by this handler alone, but a corrupted index must never let a Free call revoke a
   // purchase-backed key.
-  if (existing !== null && existing.keyId !== keyId && existing.productId === PRODUCT_ID_FREE) {
-    await markSupersededKeyDead(env, existing.keyId, keyId, now);
-    console.log(
-      `provision-free: rotated ${shortId(existing.keyId)} → ${shortId(keyId)} for device ${deviceHash.slice(0, 8)}`,
+  if (supersededKeyId !== null) {
+    kvWrites.push(
+      markSupersededKeyDead(env, supersededKeyId, keyId, now).then(() => {
+        console.log(
+          `provision-free: rotated ${shortId(supersededKeyId)} → ${shortId(keyId)} for device ${deviceHash.slice(0, 8)}`,
+        );
+      }),
     );
   }
+
+  await Promise.all(kvWrites);
 
   if (liveDo) {
     const doUsage = await callLicenceMeter<LicenceUsageSummary>(
@@ -757,10 +799,10 @@ export async function handleProvisionFreeToken(
         ok: true,
         virtualKey,
         proxyBaseUrl: config.proxyBaseUrl,
-        expiresAt: trialExpiresAt,
+        expiresAt: doCaps.permanentFree ? 0 : trialExpiresAt,
         plan: tierForProductId(PRODUCT_ID_FREE),
         status: STATUS.ACTIVE,
-        periodEnd: trialExpiresAt,
+        periodEnd: doCaps.permanentFree ? doUsage.renewsAt : trialExpiresAt,
         quotaPeriod: doUsage.periodId,
         quotaUsed: doUsage.usedPpm,
         quotaLimit: doUsage.limitPpm,
@@ -774,20 +816,25 @@ export async function handleProvisionFreeToken(
   }
 
   const quota = await readTierUsage(env.PRO_KV, meterId, now);
+  // Permanent-Free (from 2027-01): the answer carries no trial expiry (`expiresAt: 0` =
+  // never, per the grant convention the client already reads), the period end is the monthly
+  // rollover, and the quota fields report the thinking thresholds/mode — the same degrade the
+  // LicenceMeter DO summary returns. Same response shape; only the values follow the period.
+  const caps = effectiveTierCapsFor(quota, PRODUCT_ID_FREE, quota.periodId);
   return jsonResponse(
     freeResponse({
       ok: true,
       virtualKey,
       proxyBaseUrl: config.proxyBaseUrl,
-      expiresAt: trialExpiresAt,
+      expiresAt: caps.permanentFree ? 0 : trialExpiresAt,
       plan: tierForProductId(PRODUCT_ID_FREE),
       status: STATUS.ACTIVE,
-      periodEnd: trialExpiresAt,
+      periodEnd: caps.permanentFree ? periodRenewsAt(now) : trialExpiresAt,
       quotaPeriod: quota.periodId,
       quotaUsed: quota.outputTokens,
-      quotaLimit: FREE_MONTHLY_OUTPUT_TOKENS,
+      quotaLimit: caps.outputLimit,
       quotaRenewsAt: periodRenewsAt(now),
-      quotaMode: "normal",
+      quotaMode: caps.mode,
       devicesUsed: 1,
       deviceLimit: 1,
       message: "Managed by Gestu",

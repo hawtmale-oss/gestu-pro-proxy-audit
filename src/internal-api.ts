@@ -9,8 +9,8 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./config";
 import { readConfig, readUpstreamApiKey } from "./config";
 import type { SubscriptionStatusId } from "./constants";
-import { DEFAULT_DEVICE_LIMIT, PLAN_FREE, PRO_MONTHLY_INPUT_TOKENS, PRO_MONTHLY_OUTPUT_TOKENS, QUOTA_UNIT_PPM, STATUS, tierForProductId } from "./constants";
-import { DEFAULT_FREE_MONTHLY_CAP_MICRO_USD, DEFAULT_SOFT_CAP_MICRO_USD, PPM_LIMIT } from "./cost";
+import { DEFAULT_DEVICE_LIMIT, PLAN_FREE, PLAN_LITE, PLAN_ULTRA, PRO_MONTHLY_INPUT_TOKENS, PRO_MONTHLY_OUTPUT_TOKENS, QUOTA_UNIT_PPM, STATUS, tierForProductId } from "./constants";
+import { DEFAULT_FREE_MONTHLY_CAP_MICRO_USD, DEFAULT_LITE_SOFT_CAP_MICRO_USD, DEFAULT_SOFT_CAP_MICRO_USD, DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD, PPM_LIMIT } from "./cost";
 import { retireFreeDeviceOnProUpgrade } from "./free";
 import { recordFunnelEventOnce } from "./funnel";
 import { licenceIndexKey } from "./licence";
@@ -21,8 +21,8 @@ import {
   getKeyRecord,
   newKeyRecord,
   putKeyRecord,
-  rememberActiveKey,
   revokeKey,
+  updateActiveKeys,
   updateKeyStatus,
 } from "./store";
 
@@ -80,9 +80,10 @@ export interface InternalUsageResult {
   monthlyCapMicroUsd: number;
   usedPpm: number;
   limitPpm: number;
-  mode: "normal" | "reduced";
+  mode: "normal" | "reduced" | "thinking_low";
   tokens: number;
   requestCount: number;
+  imageCount: number;
   renewsAt: number;
   // Split token counters and tier ceilings: `entitlement-service` builds the client's
   // `ProProvisionResponse.quota*` fields from these, and the app meters output tokens, so the
@@ -168,7 +169,13 @@ export class InternalApi extends WorkerEntrypoint<Env> {
     const deviceLimit = input.deviceLimit ?? DEFAULT_DEVICE_LIMIT;
     const tier = tierForProductId(input.plan);
     const defaultCap =
-      tier === PLAN_FREE ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD : DEFAULT_SOFT_CAP_MICRO_USD;
+      tier === PLAN_FREE
+        ? DEFAULT_FREE_MONTHLY_CAP_MICRO_USD
+        : tier === PLAN_LITE
+          ? DEFAULT_LITE_SOFT_CAP_MICRO_USD
+          : tier === PLAN_ULTRA
+            ? DEFAULT_ULTRA_OVERFLOW_THRESHOLD_MICRO_USD
+            : DEFAULT_SOFT_CAP_MICRO_USD;
     const monthlyCapMicroUsd =
       input.monthlyCapMicroUsd > 0 ? Math.round(input.monthlyCapMicroUsd) : defaultCap;
 
@@ -205,15 +212,31 @@ export class InternalApi extends WorkerEntrypoint<Env> {
       }
     }
 
-    if (replacedKeyId) {
-      await revokeKey(this.env.PRO_KV, replacedKeyId, STATUS.REVOKED, now);
+    const removedKeyIds: string[] = [];
+    const revocations: Promise<void>[] = [];
+    if (replacedKeyId && replacedKeyId !== input.keyId) {
+      removedKeyIds.push(replacedKeyId);
+      revocations.push(
+        revokeKey(this.env.PRO_KV, replacedKeyId, STATUS.REVOKED, now, { skipIndexUpdate: true }),
+      );
     }
-    if (evictedKeyId) {
-      await revokeKey(this.env.PRO_KV, evictedKeyId, STATUS.REVOKED, now);
+    if (evictedKeyId && evictedKeyId !== input.keyId && evictedKeyId !== replacedKeyId) {
+      removedKeyIds.push(evictedKeyId);
+      revocations.push(
+        revokeKey(this.env.PRO_KV, evictedKeyId, STATUS.REVOKED, now, { skipIndexUpdate: true }),
+      );
+    }
+    if (revocations.length > 0) {
+      await Promise.all(revocations);
     }
 
     const freeUpgrade =
-      tier !== PLAN_FREE ? await retireFreeDeviceOnProUpgrade(this.env, input.deviceId, now) : { retiredFreeKeyId: null, freeMeterId: null };
+      tier !== PLAN_FREE
+        ? await retireFreeDeviceOnProUpgrade(this.env, input.deviceId, now, { skipIndexUpdate: true })
+        : { retiredFreeKeyId: null, freeMeterId: null };
+    if (freeUpgrade.retiredFreeKeyId) {
+      removedKeyIds.push(freeUpgrade.retiredFreeKeyId);
+    }
 
     const record = {
       ...newKeyRecord({
@@ -236,17 +259,31 @@ export class InternalApi extends WorkerEntrypoint<Env> {
       monthlyCapMicroUsd,
     };
 
-    await putKeyRecord(this.env.PRO_KV, record);
-    await rememberActiveKey(this.env.PRO_KV, input.keyId);
-    await this.env.PRO_KV.put(licenceIndexKey(input.licenceId, input.deviceId), input.keyId);
-
     const tracked = await readLicenceKeyIds(this.env.PRO_KV, input.licenceId);
-    const filtered = tracked.filter((id) => id !== replacedKeyId && id !== evictedKeyId);
-    await writeLicenceKeyIds(this.env.PRO_KV, input.licenceId, [...filtered, input.keyId]);
+    const nextTracked = [
+      ...new Set(
+        [...tracked.filter((id) => id !== replacedKeyId && id !== evictedKeyId), input.keyId].filter(
+          (k) => k !== "",
+        ),
+      ),
+    ];
+    const trackedChanged =
+      nextTracked.length !== tracked.length ||
+      nextTracked.some((id, idx) => id !== tracked[idx]);
 
-    if (tier !== PLAN_FREE && proxyStatus === STATUS.ACTIVE && replacedKeyId === null) {
-      await recordFunnelEventOnce(this.env, "pro_activated", input.licenceId, now);
+    const writes: Promise<unknown>[] = [
+      putKeyRecord(this.env.PRO_KV, record),
+      updateActiveKeys(this.env.PRO_KV, { add: [input.keyId], remove: removedKeyIds }),
+      this.env.PRO_KV.put(licenceIndexKey(input.licenceId, input.deviceId), input.keyId),
+    ];
+    if (trackedChanged) {
+      writes.push(writeLicenceKeyIds(this.env.PRO_KV, input.licenceId, nextTracked));
     }
+    if (tier !== PLAN_FREE && proxyStatus === STATUS.ACTIVE && replacedKeyId === null) {
+      const funnelMetric = tier === PLAN_LITE ? "lite_activated" : "pro_activated";
+      writes.push(recordFunnelEventOnce(this.env, funnelMetric, input.licenceId, now));
+    }
+    await Promise.all(writes);
 
     return { ok: true, replacedKeyId, evictedKeyId };
   }
@@ -280,17 +317,24 @@ export class InternalApi extends WorkerEntrypoint<Env> {
     const kvKeyIds = await readLicenceKeyIds(this.env.PRO_KV, input.licenceId);
     const allKeyIds = [...new Set([...doKeyIds, ...kvKeyIds])];
 
-    for (const keyId of allKeyIds) {
-      if (proxyStatus === STATUS.REVOKED) {
-        await revokeKey(this.env.PRO_KV, keyId, STATUS.REVOKED, now);
-      } else {
-        await updateKeyStatus(
-          this.env.PRO_KV,
-          keyId,
-          { status: proxyStatus, expiresAt: effectiveExpiry },
-          now,
-        );
-      }
+    if (proxyStatus === STATUS.REVOKED) {
+      await Promise.all(
+        allKeyIds.map((keyId) =>
+          revokeKey(this.env.PRO_KV, keyId, STATUS.REVOKED, now, { skipIndexUpdate: true }),
+        ),
+      );
+      await updateActiveKeys(this.env.PRO_KV, { remove: allKeyIds });
+    } else {
+      await Promise.all(
+        allKeyIds.map((keyId) =>
+          updateKeyStatus(
+            this.env.PRO_KV,
+            keyId,
+            { status: proxyStatus, expiresAt: effectiveExpiry },
+            now,
+          ),
+        ),
+      );
     }
 
     return { ok: true, updatedKeyIds: allKeyIds };
@@ -327,11 +371,10 @@ export class InternalApi extends WorkerEntrypoint<Env> {
         await revokeKey(this.env.PRO_KV, targetKeyId, STATUS.REVOKED, now);
       }
       const tracked = await readLicenceKeyIds(this.env.PRO_KV, input.licenceId);
-      await writeLicenceKeyIds(
-        this.env.PRO_KV,
-        input.licenceId,
-        tracked.filter((id) => id !== targetKeyId),
-      );
+      const nextTracked = tracked.filter((id) => id !== targetKeyId);
+      if (nextTracked.length !== tracked.length) {
+        await writeLicenceKeyIds(this.env.PRO_KV, input.licenceId, nextTracked);
+      }
     }
 
     return { ok: true, releasedKeyId: targetKeyId ?? null };
@@ -357,6 +400,7 @@ export class InternalApi extends WorkerEntrypoint<Env> {
         mode: summary.mode,
         tokens: summary.tokens,
         requestCount: summary.requestCount,
+        imageCount: summary.imageCount,
         renewsAt: summary.renewsAt,
         tier: summary.tier,
         inputTokens: summary.inputTokens,
@@ -375,6 +419,7 @@ export class InternalApi extends WorkerEntrypoint<Env> {
       mode: "normal",
       tokens: 0,
       requestCount: 0,
+      imageCount: 0,
       renewsAt: periodRenewsAt(now),
       tier: "pro",
       inputTokens: 0,
